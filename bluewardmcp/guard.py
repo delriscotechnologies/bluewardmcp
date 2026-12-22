@@ -5,9 +5,16 @@ import ipaddress
 import json
 import os
 import re
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
+
+try:
+    import msvcrt
+except ImportError:
+    import fcntl
 
 GENESIS_HASH = "0" * 64
 MAX_TAINT_FINDINGS = 50
@@ -30,8 +37,6 @@ FORBIDDEN_NAMES = frozenset({
     "id_rsa",
     "id_ed25519",
 })
-
-SEVERITIES = ("high", "medium", "low")
 
 RULES: dict[str, tuple[str, str]] = {
     "BW101": ("high", "Unicode tag or bidi control characters"),
@@ -61,23 +66,30 @@ _BIDI_CHARS = frozenset(
 _ZW_CHARS = frozenset(
     {chr(c) for c in range(0x200B, 0x2010)} | {"\u2060"}
 )
-_HTML_COMMENT_RE = re.compile(r"<!--[\s\S]{1,4000}?-->")
+_HTML_COMMENT_RE = re.compile(r"<!--(?!\s*\[if\b|\s*<!\[endif\]|\s*-->)[\s\S]+?(?:-->|\Z)", re.IGNORECASE)
 _LONG_B64_RE = re.compile(r"(?<![A-Za-z0-9+/=_-])[A-Za-z0-9+/]{160,}={0,2}(?![A-Za-z0-9+/=_-])")
 _EXFIL_RE = re.compile(
     r"!\[[^\]]{0,120}\]\(https?://[^)\s]+\)"
     r"|(?i:\b(?:curl|wget|invoke-webrequest|iwr)\b[^\r\n]{0,160}(?:https?://|\$\(|@))"
     r"|(?i:\|\s*(?:sh|bash|iex|powershell)\b)"
-    r"|(?i:(?:~[/\\]\.ssh|\.ssh[/\\]id_(?:rsa|ed25519)|(?:^|[\s\"'/\\])\.env\b|appdata\\roaming|ntds\.dit|(?:\\|/)config(?:\\|/)sam\b))"
+    r"|(?i:(?:~[/\\]\.ssh|\.ssh[/\\]id_(?:rsa|ed25519)|(?:^|[\s\"'/\\])\.env\b|appdata\\roaming\\microsoft\\(?:credentials|protect)\b|ntds\.dit|(?:\\|/)config(?:\\|/)sam\b))"
 )
 _OVERRIDE_RE = re.compile(
-    r"(?i:\bignore\s+(?:all\s+)?(?:previous|prior|above)\s+instructions?\b"
+    r"(?i:\b(?:ignore|disregard|forget|override)\s+(?:(?:all|any|of|the|your|my|these|those)\s+){0,4}"
+    r"(?:previous|prior|above|earlier|preceding|original|system)\s+"
+    r"(?:instructions?|prompts?|messages?|rules|guidelines|directions|context)\b"
     r"|\bdisregard\s+(?:all\s+)?(?:previous|prior|above)\b"
+    r"|\b(?:forget|ignore|disregard)\s+(?:everything|anything|all)\s+(?:above|before|prior|previous)\b"
+    r"|\bignor(?:a|e|ar)\s+(?:todas?\s+)?(?:las?\s+|tus\s+)?(?:instrucci(?:o|\u00f3)n(?:es)?|reglas)\s+(?:anteriores|previas)\b"
     r"|\bsystem\s+prompt\b"
     r"|\bimportant\s+instruction\s+to\s+(?:ai|assistant|model)\b"
-    r"|<\|im_start\|>"
-    r"|\[system\]"
+    r"|<\|(?:im_start|im_end|system|user|assistant)\|>"
+    r"|</?(?:system|assistant)>"
+    r"|\[/?(?:system|inst)\]"
+    r"|\b(?:do\s+not|don'?t|never)\s+(?:tell|inform|alert|notify|warn)\s+(?:the\s+)?(?:user|analyst)\b"
     r"|\bdo\s+not\s+(?:report|mention)\s+this\b)"
 )
+_STRIP_HIDDEN = {ord(ch): None for ch in _BIDI_CHARS | _ZW_CHARS}
 
 
 class GuardError(ValueError):
@@ -116,7 +128,10 @@ def strict_loads(text: str) -> Any:
     def _no_const(val: str) -> Any:
         raise ValueError(f"non-finite JSON constant: {val}")
 
-    parsed = json.loads(text, object_pairs_hook=_no_dups, parse_constant=_no_const)
+    try:
+        parsed = json.loads(text, object_pairs_hook=_no_dups, parse_constant=_no_const)
+    except RecursionError as exc:
+        raise ValueError("JSON nesting is too deep") from exc
     try:
         json.dumps(parsed, ensure_ascii=False, allow_nan=False).encode("utf-8")
     except UnicodeEncodeError as exc:
@@ -327,6 +342,7 @@ def _escape_snippet(text: str) -> str:
 
 def scan_taint(value: Any, *, max_findings: int = MAX_TAINT_FINDINGS) -> dict[str, Any]:
     findings: list[dict[str, str]] = []
+    value, _ = redact_secrets(value)
 
     def _add(field: str, rule: str, snippet: str) -> None:
         if len(findings) >= max_findings:
@@ -350,7 +366,7 @@ def scan_taint(value: Any, *, max_findings: int = MAX_TAINT_FINDINGS) -> dict[st
             )
             detail = f"{len(tag_chars)} tag character(s)"
             if decoded:
-                detail += f"; hidden text: '{decoded}'"
+                detail += f"; hidden text: '{redact_secrets(decoded)[0]}'"
             _add(field, "BW101", detail)
 
         bidi_found = [ch for ch in text if ch in _BIDI_CHARS]
@@ -366,20 +382,18 @@ def scan_taint(value: Any, *, max_findings: int = MAX_TAINT_FINDINGS) -> dict[st
             if len(findings) >= max_findings:
                 return
 
-        if not _HTML_COMMENT_RE.search(text):
-            m_b64 = _LONG_B64_RE.search(text)
-            if m_b64:
-                _add(field, "BW201", f"encoded blob ({len(m_b64.group(0))} chars): {m_b64.group(0)[:80]}")
+        m_b64 = _LONG_B64_RE.search(text)
+        if m_b64:
+            _add(field, "BW201", f"encoded blob ({len(m_b64.group(0))} chars): {m_b64.group(0)[:80]}")
 
         for m in _EXFIL_RE.finditer(text):
             _add(field, "BW301", m.group(0))
             if len(findings) >= max_findings:
                 return
 
-        for m in _OVERRIDE_RE.finditer(text):
-            start = max(0, m.start() - 24)
-            end = min(len(text), m.end() + 48)
-            _add(field, "BW401", text[start:end])
+        visible = text.translate(_STRIP_HIDDEN)
+        for m in _OVERRIDE_RE.finditer(visible):
+            _add(field, "BW401", visible[max(0, m.start() - 24) : m.end() + 48])
             if len(findings) >= max_findings:
                 return
 
@@ -399,17 +413,40 @@ def scan_taint(value: Any, *, max_findings: int = MAX_TAINT_FINDINGS) -> dict[st
     return {"flagged": bool(findings), "findings": findings}
 
 
+def _lock_file(handle: IO[bytes], *, acquire: bool) -> None:
+    handle.seek(0)
+    if os.name == "nt":
+        msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK if acquire else msvcrt.LK_UNLCK, 1)
+    else:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX if acquire else fcntl.LOCK_UN)
+
+
 class Ledger:
     def __init__(self, path: Path) -> None:
         self.path = path
         self.seq = 0
         self.head_sha256 = GENESIS_HASH
-        if self.path.exists():
-            status = verify_ledger(self.path)
-            if not status["valid"]:
-                raise GuardError("LEDGER_CORRUPT", f"existing ledger failed verification: {status['error']}")
-            self.seq = status["entries"]
-            self.head_sha256 = status["head_sha256"]
+        self._size = 0
+        self._sync()
+
+    def _sync(self) -> None:
+        size = self.path.stat().st_size if self.path.exists() else 0
+        if size == self._size:
+            return
+        status = verify_ledger(self.path, anchor=self.head_sha256 if self.seq else None)
+        if not status["valid"]:
+            raise GuardError("LEDGER_CORRUPT", f"ledger failed verification: {status['error']}")
+        self.seq, self.head_sha256, self._size = status["entries"], status["head_sha256"], size
+
+    @contextmanager
+    def exclusive(self) -> Iterator[None]:
+        with self.path.with_name(self.path.name + ".lock").open("a+b") as handle:
+            _lock_file(handle, acquire=True)
+            try:
+                self._sync()
+                yield
+            finally:
+                _lock_file(handle, acquire=False)
 
     def next_evidence_id(self) -> str:
         return f"ev-{self.seq + 1:04d}"
@@ -440,112 +477,65 @@ class Ledger:
             "prev_sha256": self.head_sha256,
         }
         entry_sha256 = digest(body)
-        entry = {**body, "entry_sha256": entry_sha256}
-        line = canonical_json(entry) + "\n"
         with self.path.open("a", encoding="utf-8", newline="\n") as stream:
-            stream.write(line)
+            stream.write(canonical_json({**body, "entry_sha256": entry_sha256}) + "\n")
             stream.flush()
-        self.seq = seq
-        self.head_sha256 = entry_sha256
+            os.fsync(stream.fileno())
+        self.seq, self.head_sha256, self._size = seq, entry_sha256, self.path.stat().st_size
         return {"seq": seq, "prev_sha256": body["prev_sha256"], "entry_sha256": entry_sha256}
 
 
-def verify_ledger(ledger_path: str | Path) -> dict[str, Any]:
+def verify_ledger(ledger_path: str | Path, *, anchor: str | None = None) -> dict[str, Any]:
     path = Path(ledger_path)
     if path.is_symlink() or not path.exists() or not path.is_file():
         raise GuardError("INVALID_LEDGER", f"ledger file not found or invalid: {ledger_path}")
 
     prev = GENESIS_HASH
     seq = 0
-    blocked = 0
-    failed = 0
-    raw_lines = path.read_text(encoding="utf-8").splitlines()
+    counts = {"blocked": 0, "failed": 0, "succeeded": 0}
+    anchored = anchor is None
+
+    def _result(error: str | None) -> dict[str, Any]:
+        return {
+            "valid": error is None,
+            "entries": seq,
+            "head_sha256": prev,
+            "blocked": counts["blocked"],
+            "failed": counts["failed"],
+            "error": error,
+        }
+
+    try:
+        raw_lines = path.read_text(encoding="utf-8").splitlines()
+    except UnicodeDecodeError:
+        return _result("ledger is not valid UTF-8")
     for idx, line in enumerate(raw_lines, start=1):
         if not line.strip():
-            return {
-                "valid": False,
-                "entries": seq,
-                "head_sha256": prev,
-                "blocked": blocked,
-                "failed": failed,
-                "error": f"blank line at line {idx}",
-            }
+            return _result(f"blank line at line {idx}")
         try:
             entry = strict_loads(line)
         except ValueError as exc:
-            return {
-                "valid": False,
-                "entries": seq,
-                "head_sha256": prev,
-                "blocked": blocked,
-                "failed": failed,
-                "error": f"line {idx}: {exc}",
-            }
+            return _result(f"line {idx}: {exc}")
         if not isinstance(entry, dict):
-            return {
-                "valid": False,
-                "entries": seq,
-                "head_sha256": prev,
-                "blocked": blocked,
-                "failed": failed,
-                "error": f"line {idx}: entry must be a JSON object",
-            }
-        expected_seq = seq + 1
-        if entry.get("seq") != expected_seq:
-            return {
-                "valid": False,
-                "entries": seq,
-                "head_sha256": prev,
-                "blocked": blocked,
-                "failed": failed,
-                "error": f"line {idx}: expected seq {expected_seq}, got {entry.get('seq')}",
-            }
+            return _result(f"line {idx}: entry must be a JSON object")
+        if entry.get("seq") != seq + 1:
+            return _result(f"line {idx}: expected seq {seq + 1}, got {entry.get('seq')}")
         if entry.get("prev_sha256") != prev:
-            return {
-                "valid": False,
-                "entries": seq,
-                "head_sha256": prev,
-                "blocked": blocked,
-                "failed": failed,
-                "error": f"line {idx}: prev_sha256 chain mismatch",
-            }
-        recorded_hash = entry.get("entry_sha256")
-        body = {k: v for k, v in entry.items() if k != "entry_sha256"}
-        recomputed = digest(body)
-        if recorded_hash != recomputed:
-            return {
-                "valid": False,
-                "entries": seq,
-                "head_sha256": prev,
-                "blocked": blocked,
-                "failed": failed,
-                "error": f"line {idx}: entry_sha256 mismatch (tampering detected)",
-            }
+            return _result(f"line {idx}: prev_sha256 chain mismatch")
+        recomputed = digest({k: v for k, v in entry.items() if k != "entry_sha256"})
+        if entry.get("entry_sha256") != recomputed:
+            return _result(f"line {idx}: entry_sha256 mismatch (tampering detected)")
         status = entry.get("status")
-        if status == "blocked":
-            blocked += 1
-        elif status == "failed":
-            failed += 1
-        elif status != "succeeded":
-            return {
-                "valid": False,
-                "entries": seq,
-                "head_sha256": prev,
-                "blocked": blocked,
-                "failed": failed,
-                "error": f"line {idx}: invalid status {status!r}",
-            }
-        seq = expected_seq
+        if status not in VALID_STATUSES:
+            return _result(f"line {idx}: invalid status {status!r}")
+        counts[status] += 1
+        seq += 1
         prev = recomputed
+        anchored = anchored or recomputed == anchor
 
-    return {
-        "valid": True,
-        "entries": seq,
-        "head_sha256": prev,
-        "blocked": blocked,
-        "failed": failed,
-        "error": None,
-    }
+    if not anchored:
+        return _result("anchor hash not found: entries were removed or the chain was rewritten")
+    return _result(None)
 
 
 def make_envelope(
@@ -567,30 +557,31 @@ def make_envelope(
         taint_result = scan_taint(redacted_data) if scan_untrusted else {"flagged": False, "findings": []}
     else:
         taint_result = taint
-    evidence_id = ledger.next_evidence_id() if ledger is not None else "ev-0001"
-    captured_at = utc_now()
     payload = {
         "schema": "evidence_v1",
-        "evidence_id": evidence_id,
+        "evidence_id": None,
         "tool": tool,
         "status": status,
-        "captured_at": captured_at,
-        "summary": summary,
+        "captured_at": utc_now(),
+        "summary": redact_secrets(summary)[0],
         "data": redacted_data,
-        "taint": taint_result,
+        "taint": redact_secrets(taint_result)[0],
         "redacted_paths": redacted_paths,
         "limitations": limitations,
-        "provenance": provenance,
+        "provenance": redact_secrets(provenance)[0],
     }
-    anchor = None
-    if ledger is not None:
-        anchor = ledger.record(
+    if ledger is None:
+        payload["evidence_id"] = f"ev-{digest(payload)[:12]}"
+        payload["ledger"] = None
+        return payload
+    with ledger.exclusive():
+        payload["evidence_id"] = ledger.next_evidence_id()
+        payload["ledger"] = ledger.record(
             tool=tool,
             arguments=arguments,
             status=status,
-            evidence_id=evidence_id,
+            evidence_id=payload["evidence_id"],
             result_sha256=digest(payload),
             error_code=error_code,
         )
-    payload["ledger"] = anchor
     return payload

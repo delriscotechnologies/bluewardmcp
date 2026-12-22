@@ -57,12 +57,23 @@ To connect an MCP client (Antigravity `mcp_config.json`, Claude Desktop/Code or 
 | --- | --- |
 | `catalog_evidence` | Inventories files under `--root` with categories, sizes, UTC timestamps and SHA-256 hashes |
 | `inspect_eml` | Extracts RFC 2047 headers, topmost `Authentication-Results`, oldest `Received` hop, URLs, attachment SHA-256 hashes and embedded messages |
-| `inspect_evtx` | Reads exported `.evtx` files via headless `Get-WinEvent`, extracts XML `EventData` and flags triage leads (Kerberoasting RC4 `4769`, `4625`, encoded `4688`, `7045`, `1102`) |
+| `inspect_evtx` | Reads exported `.evtx` files via headless `Get-WinEvent`, extracts XML `EventData` and flags triage leads from Security, PowerShell and Sysmon logs |
 | `build_timeline` | Correlates `.csv`, `.tsv`, `.txt` and `.jsonl` logs around one identity and aliases into a UTC timeline with inter-event deltas |
 | `snapshot_network` | Lists local Windows TCP/UDP sockets, IP scopes, owning process Authenticode status and candidate inbound Firewall rules |
 | `probe_lan` | Resolves IPv4-to-MAC via Windows `SendARP` and checks bounded TCP ports on RFC1918 private, link-local or loopback hosts only |
 
 The server also exposes three MCP investigation playbooks (`prompts/list`): `triage_phishing`, `investigate_identity` and `triage_host_network`.
+
+### Event leads
+
+| Source | Event IDs | Flags |
+| --- | --- | --- |
+| Security | `4768`, `4769` | AS-REP roasting (ticket granted without pre-authentication), Kerberoasting (RC4 service ticket) |
+| Security | `4625`, `4648`, `4672` | Failed logons, explicit credentials, special privileges |
+| Security | `4688`, `4720`, `4728`, `4732`, `1102` | Encoded commands, account and group changes, cleared log |
+| Security, System | `4698`, `7045` | New scheduled tasks and services |
+| PowerShell | `4104` | Script blocks with AMSI tampering, download or memory-loading patterns |
+| Sysmon | `1`, `3`, `11`, `22` | Office spawning interpreters, interpreter network and DNS activity, Startup and dropped executables |
 
 ### Taint rules
 
@@ -83,6 +94,8 @@ Offline CLI commands print JSON envelopes or verification results directly:
 .\.venv\Scripts\bluewardmcp.exe verify C:\cases\case-01\ledger.jsonl
 .\.venv\Scripts\bluewardmcp.exe rules
 ```
+
+`verify` prints `head_sha256`. Keep it somewhere else and pass it later with `--anchor` to detect removed entries.
 
 Example `evidence_v1` envelope (synthetic values):
 
@@ -133,8 +146,9 @@ Example `evidence_v1` envelope (synthetic values):
 
 - File tools read strictly inside `--root` and reject symbolic links, UNC/device paths and sensitive dotfiles. `--ledger` must point outside `--root`.
 - `inspect_eml` caps inputs at 50 MiB, 30 MIME levels and 10,000 parts. SPF, DKIM and DMARC are read from the topmost `Authentication-Results` server ID and not cryptographically verified against DNS.
-- `inspect_evtx` reads exported `.evtx` files up to 200 MiB and returns at most 200 events per call; triage leads are hints for review, not verdicts.
-- `build_timeline` caps files at 100 MiB and 200,000 scanned rows total.
+- `inspect_evtx` reads exported `.evtx` files up to 200 MiB and returns at most 200 events and accepts at most 20 event IDs per call; triage leads are hints for review, not verdicts.
+- `build_timeline` caps files at 100 MiB and 200,000 scanned rows total. Timestamps without an offset are read as UTC.
+- Long results are returned in pages of about 80,000 characters; continue from `next_offset`.
 - `snapshot_network` runs in the current Windows security context; paths and Authenticode status of protected system processes may appear as `Unavailable` without administrator rights.
 - `probe_lan` accepts only RFC1918 private, IPv4 link-local and loopback addresses and at most 64 TCP ports per call; public IPv4 addresses, IPv6 and hostnames are blocked. ARP is unauthenticated and may reflect a cached local ARP entry.
 - Prompt-injection taint detection is lexical and rule-based: a finding does not prove malice, and a clean scan does not guarantee safety.

@@ -41,6 +41,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     ver = sub.add_parser("verify", help="verify the SHA-256 hash chain of a ledger file")
     ver.add_argument("ledger", metavar="LEDGER", help="path to ledger.jsonl")
+    ver.add_argument("--anchor", metavar="SHA256", help="head_sha256 saved earlier; fails if that entry is gone")
 
     sub.add_parser("rules", help="list tools, taint rules and resource limits as JSON")
     return parser
@@ -74,7 +75,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
 
         if args.command == "verify":
-            result = verify_ledger(args.ledger)
+            result = verify_ledger(args.ledger, anchor=args.anchor.lower() if args.anchor else None)
             sys.stdout.write(json.dumps(result, indent=2, ensure_ascii=True) + "\n")
             return 0 if result["valid"] else 1
 

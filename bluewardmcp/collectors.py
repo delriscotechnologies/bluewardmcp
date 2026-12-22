@@ -8,6 +8,7 @@ import email.header
 import email.parser
 import email.policy
 import email.utils
+import hashlib
 import io
 import ipaddress
 import json
@@ -18,6 +19,7 @@ import struct
 import subprocess
 import sys
 import time
+from collections.abc import Iterator
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -46,10 +48,21 @@ LIMITS: dict[str, int] = {
     "catalog_hash_bytes": 104_857_600,
     "lan_ports": 64,
     "powershell_timeout_seconds": 25,
+    "evtx_event_ids": 20,
+    "response_chars": 80_000,
+    "listed_items": 100,
+    "listed_chars": 500,
 }
 
+csv.field_size_limit(LIMITS["timeline_file_bytes"])
+
 DEFAULT_EVTX_IDS: tuple[int, ...] = (
+    1,
+    3,
+    11,
+    22,
     1102,
+    4104,
     4624,
     4625,
     4648,
@@ -70,7 +83,7 @@ DEFAULT_LAN_PORTS: tuple[int, ...] = (22, 80, 135, 139, 443, 445, 3389, 5985)
 _URL_RE = re.compile(r"https?://[^\s<>\"'`)\]]+", re.IGNORECASE)
 _IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
 _RECEIVED_FROM_RE = re.compile(r"(?i)\bfrom\s+([^\s();]+)")
-_AUTH_MECH_RE = re.compile(r"(?i)\b(spf|dkim|dmarc)\s*=\s*([a-z0-9_-]+)")
+_AUTH_MECH_RE = re.compile(r"\s*(spf|dkim|dmarc)(?:\s*/\s*\d+)?\s*=\s*([a-z0-9_-]+)", re.IGNORECASE)
 _VALID_AUTH_RESULTS = frozenset({
     "pass",
     "fail",
@@ -84,6 +97,18 @@ _VALID_AUTH_RESULTS = frozenset({
 })
 _SUSP_CMD_RE = re.compile(
     r"(?i)(?:-enc\b|-encodedcommand\b|frombase64string|invoke-expression|\biex\b|downloadstring|certutil[^\r\n]*-urlcache)"
+)
+_SUSP_SCRIPT_RE = re.compile(
+    r"(?i)(?:amsiutils|amsiinitfailed|net\.webclient|downloadfile|reflection\.assembly\]::load|virtualalloc"
+    r"|invoke-mimikatz|sekurlsa|minidumpwritedump|set-mppreference[^\r\n]*-disable|add-mppreference[^\r\n]*-exclusion)"
+)
+_OFFICE_RE = re.compile(r"(?i)(?:^|\\)(?:winword|excel|powerpnt|outlook|onenote|msaccess|mspub)\.exe$")
+_INTERPRETER_RE = re.compile(
+    r"(?i)(?:^|\\)(?:powershell|pwsh|cmd|wscript|cscript|mshta|rundll32|regsvr32|certutil|bitsadmin)\.exe$"
+)
+_STARTUP_RE = re.compile(r"(?i)\\start menu\\programs\\startup\\")
+_DROP_RE = re.compile(
+    r"(?i)\\(?:temp|downloads|users\\public)\\.*\.(?:exe|dll|scr|ps1|psm1|bat|cmd|vbs|vbe|js|jse|wsf|hta|lnk)$"
 )
 
 _EXT_CATEGORY: dict[str, str] = {
@@ -104,6 +129,25 @@ def _as_list(value: Any) -> list[Any]:
     if isinstance(value, list):
         return value
     return [value]
+
+
+def _fit_page(items: list[Any]) -> list[Any]:
+    used = 0
+    for index, item in enumerate(items):
+        used += len(json.dumps(item))
+        if index and used > LIMITS["response_chars"]:
+            return items[:index]
+    return items
+
+
+def _next_offset(offset: int, returned: int, total: int) -> int | None:
+    end = offset + returned
+    return end if returned and end < total else None
+
+
+def _clip(text: str) -> str:
+    cap = LIMITS["listed_chars"]
+    return text if len(text) <= cap else f"{text[:cap]}...(len={len(text)})"
 
 
 def _run_ps(script: str, env_vars: dict[str, str] | None = None, timeout: int | None = None) -> Any:
@@ -159,7 +203,7 @@ def _run_ps(script: str, env_vars: dict[str, str] | None = None, timeout: int | 
 
 
 def _hash_file(path: Path) -> str:
-    h = __import__("hashlib").sha256()
+    h = hashlib.sha256()
     with path.open("rb") as stream:
         while True:
             chunk = stream.read(65_536)
@@ -235,15 +279,18 @@ def catalog_evidence(
         if truncated:
             break
 
-    page = entries[offset : offset + limit]
+    page = _fit_page(entries[offset : offset + limit])
+    shown_notes = notes[: LIMITS["listed_items"]]
+    taint = scan_taint({"files": [e["path"] for e in page], "notes": shown_notes})
     data = {
         "total_files": len(entries),
         "truncated": truncated,
         "counts_by_category": counts,
         "offset": offset,
         "limit": limit,
+        "next_offset": _next_offset(offset, len(page), len(entries)),
         "files": page,
-        "notes": notes,
+        "notes": shown_notes,
     }
     summary = f"Cataloged {len(entries)} file(s) under {subfolder or '.'} (returning {len(page)})."
     limitations = [
@@ -255,7 +302,7 @@ def catalog_evidence(
         "sha256": None,
         "parameters_sha256": digest({"subfolder": subfolder, "limit": limit, "offset": offset}),
     }
-    return data, summary, limitations, provenance, {"flagged": False, "findings": []}
+    return data, summary, limitations, provenance, taint
 
 
 def _decode_header_value(raw: str | None) -> str:
@@ -285,35 +332,63 @@ def _extract_domain(header_val: str) -> str:
     return addr.rsplit("@", 1)[1].strip().lower().rstrip(">")
 
 
+def _split_auth_header(raw: str) -> tuple[list[str], bool]:
+    segments = [""]
+    depth = 0
+    quoted = False
+    chars = iter(raw)
+    for ch in chars:
+        if ch == "\\" and (quoted or depth):
+            next(chars, None)
+        elif quoted:
+            quoted = ch != '"'
+        elif ch == "(":
+            depth += 1
+        elif depth:
+            depth -= ch == ")"
+        elif ch == '"':
+            quoted = True
+            segments[-1] += "?"
+        elif ch == ";":
+            segments.append("")
+        else:
+            segments[-1] += ch
+    return segments, quoted or depth > 0
+
+
 def _parse_auth_results(raw_headers: list[str], notes: list[str]) -> dict[str, Any]:
     if not raw_headers:
         return {"authserv_id": None, "spf": "None", "dkim": "None", "dmarc": "None"}
 
-    parsed_entries: list[tuple[str, str]] = []
+    parsed_entries: list[tuple[str | None, list[str]]] = []
     for hdr in raw_headers:
-        cleaned = re.sub(r"\([^)]*\)", " ", hdr).strip()
-        head, _, rest = cleaned.partition(";")
-        authserv_id = head.strip().split()[0].lower() if head.strip() else ""
-        if authserv_id:
-            parsed_entries.append((authserv_id, rest))
+        segments, malformed = _split_auth_header(re.sub(r"\s+", " ", str(hdr)))
+        if malformed:
+            notes.append("Authentication-Results header has an unclosed quote or comment; text after it was ignored.")
+        if _AUTH_MECH_RE.match(segments[0]):
+            parsed_entries.append((None, segments))
+        elif segments[0].strip():
+            parsed_entries.append((segments[0].split()[0].lower(), segments[1:]))
 
     if not parsed_entries:
         notes.append("Authentication-Results headers present but authserv-id could not be parsed.")
         return {"authserv_id": None, "spf": "Unrecognized", "dkim": "Unrecognized", "dmarc": "Unrecognized"}
 
     top_id = parsed_entries[0][0]
-    other_ids = sorted({aid for aid, _ in parsed_entries[1:] if aid != top_id})
+    if top_id is None:
+        notes.append("Topmost Authentication-Results header has no server ID, as Microsoft 365 writes it.")
+    other_ids = sorted({aid or "(no server ID)" for aid, _ in parsed_entries[1:] if aid != top_id})
     if other_ids:
         notes.append(f"Ignored lower Authentication-Results headers from other server IDs: {', '.join(other_ids)}")
 
     seen: dict[str, list[str]] = {"spf": [], "dkim": [], "dmarc": []}
-    for aid, body in parsed_entries:
+    for aid, segments in parsed_entries:
         if aid != top_id:
             continue
-        for m in _AUTH_MECH_RE.finditer(body):
-            mech = m.group(1).lower()
-            val = m.group(2).lower()
-            seen[mech].append(val)
+        for segment in segments:
+            m = _AUTH_MECH_RE.match(segment)
+            if m:
+                seen[m.group(1).lower()].append(m.group(2).lower())
 
     result: dict[str, Any] = {"authserv_id": top_id}
     for mech in ("spf", "dkim", "dmarc"):
@@ -388,8 +463,7 @@ def inspect_eml(
         except Exception:
             notes.append("Could not parse Date header into UTC timestamp.")
 
-    auth_headers = [_decode_header_value(h) for h in msg.get_all("Authentication-Results", [])]
-    auth_results = _parse_auth_results(auth_headers, notes)
+    auth_results = _parse_auth_results(msg.get_all("Authentication-Results", []), notes)
     oldest_received = _parse_oldest_received(msg.get_all("Received", []))
 
     from_domain = _extract_domain(headers["from"])
@@ -435,10 +509,7 @@ def inspect_eml(
             children = payload if isinstance(payload, list) else ([payload] if isinstance(payload, email.message.Message) else [])
             for child in children:
                 if isinstance(child, email.message.Message):
-                    child_auth = _parse_auth_results(
-                        [_decode_header_value(h) for h in child.get_all("Authentication-Results", [])],
-                        notes,
-                    )
+                    child_auth = _parse_auth_results(child.get_all("Authentication-Results", []), notes)
                     embedded_messages.append({
                         "subject": _decode_header_value(child.get("Subject")),
                         "from": _decode_header_value(child.get("From")),
@@ -498,21 +569,30 @@ def inspect_eml(
         "headers": headers,
         "urls": urls,
         "attachments": [a["filename"] for a in attachments],
+        "embedded_messages": embedded_messages,
+        "oldest_received": oldest_received,
+        "analysis_notes": notes,
         "text_parts": raw_text_segments,
     }
     taint = scan_taint(taint_input)
+    cap = LIMITS["listed_items"]
 
     data = {
-        "headers": headers,
+        "headers": {k: _clip(v) if v else v for k, v in headers.items()},
         "authentication_results": auth_results,
         "sender_evidence": sender_evidence,
-        "urls": urls,
-        "attachments": attachments,
-        "embedded_messages": embedded_messages,
+        "url_count": len(urls),
+        "urls": [_clip(u) for u in urls[:cap]],
+        "attachment_count": len(attachments),
+        "attachments": [{**a, "filename": _clip(a["filename"])} for a in attachments[:cap]],
+        "embedded_message_count": len(embedded_messages),
+        "embedded_messages": [
+            {**e, "subject": _clip(e["subject"]), "from": _clip(e["from"])} for e in embedded_messages[:cap]
+        ],
         "body_preview": body_preview,
         "body_truncated": body_truncated,
         "mime_parts_inspected": part_count,
-        "analysis_notes": notes,
+        "analysis_notes": [_clip(n) for n in notes[:cap]],
     }
     rel_path = target.relative_to(root).as_posix()
     summary = (
@@ -524,6 +604,7 @@ def inspect_eml(
         "SPF, DKIM and DMARC values are read from the topmost Authentication-Results server ID and not verified against DNS.",
         "The oldest Received header is investigative evidence and can be forged by upstream relays.",
         "Attachment SHA-256 hashes identify decoded bytes; they do not classify a file as safe or malicious.",
+        f"Lists return the first {cap} items next to their total count; taint scanning covers all of them.",
         "URL extraction is lexical; HTML is never rendered and no network requests are made.",
     ]
     provenance = {
@@ -539,8 +620,38 @@ def detect_evtx_leads(event: dict[str, Any]) -> list[str]:
     eid = event.get("event_id")
     edata = event.get("event_data") if isinstance(event.get("event_data"), dict) else {}
     edata_lower = {str(k).lower(): str(v) for k, v in edata.items()}
+    provider = str(event.get("provider", "")).lower()
 
-    if eid == 4769:
+    if "sysmon" in provider:
+        image = edata_lower.get("image", "")
+        interpreter = bool(_INTERPRETER_RE.search(image))
+        if eid == 1:
+            if _SUSP_CMD_RE.search(edata_lower.get("commandline", "")):
+                leads.append("suspicious_commandline")
+            if interpreter and _OFFICE_RE.search(edata_lower.get("parentimage", "")):
+                leads.append("office_spawned_interpreter")
+        elif eid == 3 and interpreter and classify_ip_scope(edata_lower.get("destinationip", "")) == "Public":
+            leads.append("interpreter_public_connection")
+        elif eid == 11:
+            target = edata_lower.get("targetfilename", "")
+            if _STARTUP_RE.search(target):
+                leads.append("startup_folder_file")
+            elif _DROP_RE.search(target):
+                leads.append("executable_dropped")
+        elif eid == 22 and interpreter:
+            leads.append("interpreter_dns_query")
+        return leads
+
+    if eid == 4104 and "powershell" in provider:
+        script = edata_lower.get("scriptblocktext", "")
+        if _SUSP_CMD_RE.search(script) or _SUSP_SCRIPT_RE.search(script):
+            leads.append("suspicious_scriptblock")
+    elif eid == 4768:
+        user = edata_lower.get("targetusername", "")
+        granted = edata_lower.get("status", "").lower() in {"0x0", "0"}
+        if granted and edata_lower.get("preauthtype", "") == "0" and not user.endswith("$"):
+            leads.append("asrep_roasting_no_preauth")
+    elif eid == 4769:
         enc = edata_lower.get("ticketencryptiontype", "").lower()
         svc = edata_lower.get("servicename", "")
         if enc in {"0x17", "0x18", "23", "24"} and svc and not svc.endswith("$") and svc.lower() != "krbtgt":
@@ -667,8 +778,8 @@ def inspect_evtx(
 
     ids_to_use: list[int] = []
     if event_ids is not None:
-        if not isinstance(event_ids, list) or len(event_ids) > 50:
-            raise GuardError("INVALID_ARGUMENT", "event_ids must be a list of at most 50 integers")
+        if not isinstance(event_ids, list) or len(event_ids) > LIMITS["evtx_event_ids"]:
+            raise GuardError("INVALID_ARGUMENT", f"event_ids must be a list of at most {LIMITS['evtx_event_ids']} integers")
         for item in event_ids:
             if type(item) is not int or item < 1 or item > 65535:
                 raise GuardError("INVALID_ARGUMENT", f"invalid event ID: {item!r}")
@@ -697,21 +808,25 @@ def inspect_evtx(
         raw_result = {"total_matched": 0, "events": []}
 
     events = _as_list(raw_result.get("events"))
-    lead_counts: dict[str, int] = {}
     for ev in events:
         if isinstance(ev, dict):
-            leads = detect_evtx_leads(ev)
-            ev["leads"] = leads
-            for lead in leads:
-                lead_counts[lead] = lead_counts.get(lead, 0) + 1
-
+            ev["leads"] = detect_evtx_leads(ev)
     taint = scan_taint(events)
+    for ev in events:
+        if isinstance(ev, dict) and isinstance(ev.get("event_data"), dict):
+            ev["event_data"] = {_clip(str(k)): _clip(str(v)) for k, v in ev["event_data"].items()}
+    events = _fit_page(events)
+    lead_counts: dict[str, int] = {}
+    for ev in events:
+        for lead in ev.get("leads", []) if isinstance(ev, dict) else []:
+            lead_counts[lead] = lead_counts.get(lead, 0) + 1
     rel_path = target.relative_to(root).as_posix()
     total = int(raw_result.get("total_matched", len(events)))
     data = {
         "total_matched": total,
         "offset": offset,
         "limit": limit,
+        "next_offset": _next_offset(offset, len(events), total),
         "event_ids_filter": None if all_events else ids_to_use,
         "identity_filter": identity.strip() or None,
         "lead_counts": lead_counts,
@@ -721,7 +836,8 @@ def inspect_evtx(
     limitations = [
         "Reads exported offline .evtx files via Get-WinEvent without modifying the file.",
         "Detected leads (for example RC4 0x17 Kerberos tickets or encoded command lines) are triage hints, not verdicts.",
-        "Event messages are truncated to 800 characters to bound context size.",
+        "Event messages are truncated to 800 characters and EventData values to 500; leads and taint use the full EventData.",
+        "Sysmon and PowerShell 4104 leads need that logging enabled on the source host.",
     ]
     provenance = {
         "source": rel_path,
@@ -738,27 +854,36 @@ def inspect_evtx(
     return data, summary, limitations, provenance, taint
 
 
-_TS_KEY_HINTS = ("timestamp", "time_utc", "timecreated", "datetime", "utc", "@timestamp", "time", "date")
+_TS_KEY_HINTS = ("timestamp", "time_utc", "timecreated", "datetime", "utc", "@timestamp", "time", "date", "fecha")
+_TS_KEYS_EXACT = frozenset({"ts", "epoch"})
 _TS_FORMATS = (
     "%Y-%m-%d %H:%M:%S",
     "%Y-%m-%d %H:%M:%S.%f",
     "%Y/%m/%d %H:%M:%S",
-    "%m/%d/%Y %H:%M:%S",
-    "%Y-%m-%dT%H:%M:%S",
 )
+_SLASH_DATE_RE = re.compile(r"(?<![\d/])(\d{1,2})/(\d{1,2})/\d{4}(?!\d)")
+_CLOCK_FORMATS = ("%H:%M:%S", "%H:%M:%S.%f", "%H:%M", "%I:%M:%S %p", "%I:%M %p")
+_EPOCH_RE = re.compile(r"\d{10}(?:\.\d+)?|\d{13}")
 
 
-def _parse_timestamp_utc(raw: Any) -> tuple[float, str] | None:
-    if raw is None:
+def _parse_epoch(value: float) -> tuple[float, str] | None:
+    seconds = value / 1000.0 if value > 100_000_000_000 else value
+    if not 946_684_800 <= seconds <= 4_102_444_800:
         return None
-    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
-        if 946_684_800 <= float(raw) <= 4_102_444_800:
-            dt = datetime.fromtimestamp(float(raw), tz=timezone.utc)
-            return dt.timestamp(), dt.isoformat(timespec="seconds")
+    dt = datetime.fromtimestamp(seconds, tz=timezone.utc)
+    return dt.timestamp(), dt.isoformat(timespec="seconds")
+
+
+def _parse_timestamp_utc(raw: Any, *, day_first: bool = False, epoch: bool = True) -> tuple[float, str] | None:
+    if raw is None or isinstance(raw, bool):
         return None
-    text = str(raw).strip()
-    if not text:
+    if isinstance(raw, (int, float)):
+        return _parse_epoch(raw) if epoch else None
+    text = re.sub(r"\s+", " ", str(raw)).strip()
+    if not text or len(text) > 64:
         return None
+    if _EPOCH_RE.fullmatch(text):
+        return _parse_epoch(float(text)) if epoch else None
     try:
         iso_text = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text
         dt = datetime.fromisoformat(iso_text)
@@ -766,15 +891,45 @@ def _parse_timestamp_utc(raw: Any) -> tuple[float, str] | None:
             dt = dt.replace(tzinfo=timezone.utc)
         dt_utc = dt.astimezone(timezone.utc)
         return dt_utc.timestamp(), dt_utc.isoformat(timespec="seconds")
-    except ValueError:
+    except (ValueError, OverflowError):
         pass
-    for fmt in _TS_FORMATS:
+    formats = _TS_FORMATS
+    if _SLASH_DATE_RE.match(text):
+        text = re.sub(r"(?i)\s*([ap])\.?\s?m\.?$", r" \1m", text).replace(",", "")
+        date_format = "%d/%m/%Y" if day_first else "%m/%d/%Y"
+        formats = tuple(f"{date_format} {clock}" for clock in _CLOCK_FORMATS)
+    for fmt in formats:
         try:
             dt = datetime.strptime(text, fmt).replace(tzinfo=timezone.utc)
             return dt.timestamp(), dt.isoformat(timespec="seconds")
         except ValueError:
             continue
     return None
+
+
+def _read_log_text(path: Path, rel: str, notes: list[str]) -> str:
+    raw = path.read_bytes()
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return raw.decode("utf-16", errors="replace")
+    sample = raw[:4096]
+    if sample.count(0) > len(sample) // 4:
+        encoding = "utf-16-le" if sample[1::2].count(0) > sample[::2].count(0) else "utf-16-be"
+        notes.append(f"{rel}: decoded as {encoding} without a byte order mark")
+        return raw.decode(encoding, errors="replace")
+    try:
+        return raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        notes.append(f"{rel}: not valid UTF-8; decoded as Windows-1252")
+        return raw.decode("cp1252", errors="replace")
+
+
+def _uses_day_first(text: str, rel: str, notes: list[str]) -> bool:
+    pairs = {(int(m.group(1)), int(m.group(2))) for m in _SLASH_DATE_RE.finditer(text)}
+    day_first = any(first > 12 for first, _ in pairs)
+    month_first = any(second > 12 for _, second in pairs)
+    if pairs and day_first == month_first:
+        notes.append(f"{rel}: slash dates are ambiguous; read as month/day/year")
+    return day_first and not month_first
 
 
 def _detect_delimiter(sample: str) -> str:
@@ -784,18 +939,41 @@ def _detect_delimiter(sample: str) -> str:
     return best if counts[best] > 0 else ","
 
 
-def _find_row_timestamp(row: dict[str, Any]) -> tuple[float, str] | None:
+def _find_row_timestamp(row: dict[str, Any], day_first: bool) -> tuple[float, str] | None:
     for hint in _TS_KEY_HINTS:
         for k, v in row.items():
-            if hint in k.lower():
-                parsed = _parse_timestamp_utc(v)
+            if hint in k.lower() or k.lower() in _TS_KEYS_EXACT:
+                parsed = _parse_timestamp_utc(v, day_first=day_first)
                 if parsed is not None:
                     return parsed
     for v in row.values():
-        parsed = _parse_timestamp_utc(v)
+        parsed = _parse_timestamp_utc(v, day_first=day_first, epoch=False)
         if parsed is not None:
             return parsed
     return None
+
+
+def _iter_rows(text: str, ext: str, rel: str, notes: list[str]) -> Iterator[tuple[int, dict[str, str] | None]]:
+    if ext == ".jsonl":
+        for lineno, line in enumerate(io.StringIO(text, newline=None), start=1):
+            if not line.strip():
+                continue
+            try:
+                obj = json.loads(line)
+            except (ValueError, RecursionError):
+                notes.append(f"{rel}:{lineno}: invalid JSON skipped")
+                obj = None
+            yield lineno, {str(k): "" if v is None else str(v) for k, v in obj.items()} if isinstance(obj, dict) else None
+        return
+    delimiter = "\t" if ext == ".tsv" else _detect_delimiter(text[:4096])
+    reader = csv.DictReader(io.StringIO(text, newline=""), delimiter=delimiter, restkey="extra_columns")
+    try:
+        for lineno, row in enumerate(reader, start=2):
+            yield lineno, {
+                str(k): " ".join(v) if isinstance(v, list) else v or "" for k, v in row.items()
+            }
+    except csv.Error as exc:
+        notes.append(f"{rel}: stopped after line {reader.line_num}: {exc}")
 
 
 def build_timeline(
@@ -827,6 +1005,7 @@ def build_timeline(
 
     matched_rows: list[tuple[float, dict[str, Any]]] = []
     scanned_rows = 0
+    unparsed = 0
     truncated = False
     notes: list[str] = []
     source_hashes: dict[str, str] = {}
@@ -838,73 +1017,37 @@ def build_timeline(
         source_hashes[rel] = _hash_file(target)
         ext = target.suffix.lower()
 
-        if ext == ".jsonl":
-            with target.open("r", encoding="utf-8", errors="replace") as stream:
-                for lineno, line in enumerate(stream, start=1):
-                    if scanned_rows >= LIMITS["timeline_rows"]:
-                        truncated = True
-                        notes.append(f"Reached row limit ({LIMITS['timeline_rows']}); remaining rows skipped.")
-                        break
-                    line_s = line.strip()
-                    if not line_s:
-                        continue
-                    scanned_rows += 1
-                    try:
-                        obj = json.loads(line_s)
-                    except json.JSONDecodeError:
-                        notes.append(f"{rel}:{lineno}: invalid JSON skipped")
-                        continue
-                    if not isinstance(obj, dict):
-                        continue
-                    flat_vals = [str(v).lower() for v in obj.values() if v is not None]
-                    matched_term = next((t for t in terms if any(t in fv for fv in flat_vals)), None)
-                    if matched_term is None:
-                        continue
-                    ts = _find_row_timestamp(obj)
-                    if ts is None:
-                        notes.append(f"{rel}:{lineno}: matched identity but timestamp could not be parsed")
-                        continue
-                    matched_rows.append((
-                        ts[0],
-                        {
-                            "time_utc": ts[1],
-                            "source": rel,
-                            "line": lineno,
-                            "matched_term": matched_term,
-                            "fields": {str(k): str(v)[:300] for k, v in obj.items()},
-                        },
-                    ))
-        elif ext in {".csv", ".tsv", ".txt"}:
-            raw_text = target.read_text(encoding="utf-8", errors="replace")
-            delimiter = "\t" if ext == ".tsv" else _detect_delimiter(raw_text[:4096])
-            reader = csv.DictReader(io.StringIO(raw_text), delimiter=delimiter)
-            for lineno, row in enumerate(reader, start=2):
-                if scanned_rows >= LIMITS["timeline_rows"]:
-                    truncated = True
-                    notes.append(f"Reached row limit ({LIMITS['timeline_rows']}); remaining rows skipped.")
-                    break
-                scanned_rows += 1
-                clean_row = {str(k): ("" if v is None else str(v)) for k, v in row.items() if k is not None}
-                flat_vals = [v.lower() for v in clean_row.values()]
-                matched_term = next((t for t in terms if any(t in fv for fv in flat_vals)), None)
-                if matched_term is None:
-                    continue
-                ts = _find_row_timestamp(clean_row)
-                if ts is None:
-                    notes.append(f"{rel}:{lineno}: matched identity but timestamp could not be parsed")
-                    continue
-                matched_rows.append((
-                    ts[0],
-                    {
-                        "time_utc": ts[1],
-                        "source": rel,
-                        "line": lineno,
-                        "matched_term": matched_term,
-                        "fields": {k: v[:300] for k, v in clean_row.items()},
-                    },
-                ))
-        else:
+        if ext not in {".jsonl", ".csv", ".tsv", ".txt"}:
             raise GuardError("INVALID_PATH", f"unsupported log extension for build_timeline: {rel}")
+        text = _read_log_text(target, rel, notes)
+        day_first = _uses_day_first(text, rel, notes)
+        for lineno, row in _iter_rows(text, ext, rel, notes):
+            if scanned_rows >= LIMITS["timeline_rows"]:
+                truncated = True
+                notes.append(f"Reached row limit ({LIMITS['timeline_rows']}); remaining rows skipped.")
+                break
+            scanned_rows += 1
+            if row is None:
+                continue
+            values = [v.lower() for v in row.values()]
+            matched_term = next((t for t in terms if any(t in v for v in values)), None)
+            if matched_term is None:
+                continue
+            ts = _find_row_timestamp(row, day_first)
+            if ts is None:
+                unparsed += 1
+                notes.append(f"{rel}:{lineno}: matched identity but timestamp could not be parsed")
+                continue
+            matched_rows.append((
+                ts[0],
+                {
+                    "time_utc": ts[1],
+                    "source": rel,
+                    "line": lineno,
+                    "matched_term": matched_term,
+                    "fields": {k[:100]: v[:300] for k, v in list(row.items())[: LIMITS["listed_items"]]},
+                },
+            ))
 
         if truncated:
             break
@@ -917,18 +1060,21 @@ def build_timeline(
         prev_epoch = epoch
         timeline_events.append(rec)
 
-    page = timeline_events[offset : offset + limit]
-    taint = scan_taint(page)
+    page = _fit_page(timeline_events[offset : offset + limit])
+    shown_notes = [_clip(n) for n in notes[:50]]
+    taint = scan_taint({"events": page, "notes": shown_notes})
     data = {
         "identity": identity.strip(),
         "aliases": alias_list,
         "rows_scanned": scanned_rows,
         "truncated": truncated,
         "total_matched": len(timeline_events),
+        "matched_without_timestamp": unparsed,
         "offset": offset,
         "limit": limit,
+        "next_offset": _next_offset(offset, len(page), len(timeline_events)),
         "events": page,
-        "notes": notes[:50],
+        "notes": shown_notes,
     }
     summary = (
         f"Correlated {len(timeline_events)} timeline event(s) across {len(files)} file(s) "
@@ -936,6 +1082,7 @@ def build_timeline(
     )
     limitations = [
         "Timestamps without an explicit timezone offset are assumed to be UTC.",
+        "Slash dates are read as month/day/year unless the file contains a day above 12 in first position.",
         f"Row scanning stops at {LIMITS['timeline_rows']} total rows and {LIMITS['timeline_file_bytes']} bytes per file.",
         "Identity matching is case-insensitive substring matching across log fields.",
     ]
@@ -1210,7 +1357,7 @@ def snapshot_network(
             "limit": limit,
         }),
     }
-    return data, summary, limitations, provenance, {"flagged": False, "findings": []}
+    return data, summary, limitations, provenance, scan_taint({"connections": connections, "firewall_rules": matched_fw})
 
 
 def _send_arp_windows(ipv4: str) -> tuple[str | None, float | None, str]:
