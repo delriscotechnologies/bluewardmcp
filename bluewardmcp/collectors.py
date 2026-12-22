@@ -7,6 +7,7 @@ import email.message
 import email.policy
 import email.utils
 import hashlib
+import html
 import io
 import ipaddress
 import json
@@ -14,6 +15,7 @@ import os
 import re
 import subprocess
 import sys
+import zipfile
 from collections import Counter
 from collections.abc import Iterator
 from datetime import datetime, timezone
@@ -33,6 +35,7 @@ from bluewardmcp.guard import (
 LIMITS: dict[str, int] = {
     "eml_bytes": 52_428_800,
     "eml_mime_parts": 10_000,
+    "eml_links": 10_000,
     "evtx_bytes": 209_715_200,
     "evtx_scan_seconds": 15,
     "timeline_file_bytes": 104_857_600,
@@ -200,7 +203,14 @@ _AUTH_RESULTS = frozenset(
     {"pass", "fail", "softfail", "neutral", "none", "temperror", "permerror", "bestguesspass", "policy"}
 )
 _PROGRAM_EXTS = frozenset({".exe", ".dll", ".scr", ".com", ".pif", ".cpl", ".sys", ".ocx"})
-_SCRIPT_EXTS = frozenset({".js", ".jse", ".vbs", ".vbe", ".wsf", ".hta", ".bat", ".cmd", ".ps1", ".lnk", ".msi"})
+_RISKY_EXTS = _PROGRAM_EXTS | frozenset(
+    ".js .jse .vbs .vbe .wsf .hta .bat .cmd .ps1 .lnk .msi .iso .img .vhd .vhdx .one .html .htm .svg .chm .url".split()
+    + ".docm .dotm .xlsm .xlam .xltm .xll .pptm .ppam .jar".split()
+)
+_ANCHOR_RE = re.compile(r"<a\b([^<>]{0,2000})>", re.IGNORECASE)
+_HREF_RE = re.compile(r"\bhref\s*=\s*[\"']?([^\"'\s>]+)", re.IGNORECASE)
+_TAG_RE = re.compile(r"<[^>]*>")
+_HOST_RE = re.compile(r"(?:https?://)?(?:[^/@\s]*@)?((?:[\w-]+\.)+[a-z]{2,})(?::\d+)?(?:[/?#]\S*)?")
 _DOCUMENT_EXTS = frozenset(
     {".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".rtf", ".txt", ".csv", ".jpg", ".jpeg", ".png", ".zip"}
 )
@@ -226,14 +236,42 @@ def _header(msg: email.message.Message, name: str) -> str:
     return _header_text(msg.get(name, ""))
 
 
-def _disguise(filename: str, content: bytes) -> str | None:
+def _attachment_warning(filename: str, content: bytes, *, inside_zip: bool = False) -> str | None:
     *_, previous, last = ["", "", *(part.strip().lower() for part in PureWindowsPath(filename.rstrip(" .")).suffixes)]
     header = int.from_bytes(content[60:64], "little")
     if content[:2] == b"MZ" and content[header : header + 4] == b"PE\0\0" and last not in _PROGRAM_EXTS:
         return f"Windows program with {last or 'no'} extension"
-    if last in _PROGRAM_EXTS | _SCRIPT_EXTS and previous in _DOCUMENT_EXTS:
+    if last in _RISKY_EXTS and previous in _DOCUMENT_EXTS:
         return f"{last} file named like a {previous} document"
+    if last in _RISKY_EXTS:
+        return f"risky file type {last}"
+    if content[:2] == b"PK" and not inside_zip:
+        try:
+            names = zipfile.ZipFile(io.BytesIO(content)).namelist()
+        except (zipfile.BadZipFile, ValueError, OSError, NotImplementedError):
+            return "damaged zip structure"
+        if any(name.lower().endswith("vbaproject.bin") for name in names):
+            return "document with macros"
+        inner = filter(None, (_attachment_warning(name, b"", inside_zip=True) for name in names))
+        return next((f"zip contains {warning}" for warning in inner), None)
     return None
+
+
+def _link_mismatches(text: str) -> list[dict[str, str]]:
+    found = []
+    for anchor in islice(_ANCHOR_RE.finditer(text), LIMITS["eml_links"]):
+        label = re.split("</a", text[anchor.end() : anchor.end() + 500], maxsplit=1, flags=re.IGNORECASE)[0]
+        href = _HREF_RE.search(anchor.group(1))
+        shown = _HOST_RE.fullmatch(html.unescape(_TAG_RE.sub("", label)).strip().lower())
+        actual = _HOST_RE.match(html.unescape(href.group(1)).strip().lower()) if href else None
+        if not shown or not actual:
+            continue
+        if "/" not in shown.group(0) and PureWindowsPath(shown.group(0)).suffix in _DOCUMENT_EXTS:
+            continue
+        a, b = (f".{m.group(1).removeprefix('www.')}" for m in (shown, actual))
+        if not a.endswith(b) and not b.endswith(a):
+            found.append({"shown": a[1:], "actual": b[1:]})
+    return found
 
 
 def _domain(address: str) -> str:
@@ -333,6 +371,7 @@ def inspect_eml(root: Path, *, path: str, max_body_chars: int) -> Result:
     embedded: list[dict[str, Any]] = []
     texts: list[str] = []
     previews: list[str] = []
+    mismatches: list[dict[str, str]] = []
     for part in parts:
         ctype = part.get_content_type()
         if part.is_multipart():
@@ -348,7 +387,7 @@ def inspect_eml(root: Path, *, path: str, max_body_chars: int) -> Result:
             continue
         content = part.get_payload(decode=True) or b""
         filename = _header_text(part.get_filename() or "")
-        warning = _disguise(filename, content)
+        warning = _attachment_warning(filename, content)
         attached = part.get_content_disposition() == "attachment" or (
             filename and (warning or ctype not in ("text/plain", "text/html"))
         )
@@ -364,6 +403,7 @@ def inspect_eml(root: Path, *, path: str, max_body_chars: int) -> Result:
             )
         if ctype in ("text/plain", "text/html", "image/svg+xml"):
             texts.append(_decode(content, part.get_content_charset()))
+            mismatches += [m for m in _link_mismatches(texts[-1]) if m not in mismatches]
             if ctype == "text/plain" and not attached:
                 previews.append(texts[-1])
 
@@ -380,12 +420,12 @@ def inspect_eml(root: Path, *, path: str, max_body_chars: int) -> Result:
             "text_parts": [text[:100_000] for text in texts],
         }
     )
-    disguised = sum(a["warning"] is not None for a in attachments)
+    warned = sum(a["warning"] is not None for a in attachments)
     cap = LIMITS["listed_items"]
     rel = target.relative_to(root).as_posix()
     return Result(
         summary=(
-            f"Parsed {rel}: {len(urls)} URL(s), {len(attachments)} attachment(s), {disguised} disguised, "
+            f"Parsed {rel}: {len(urls)} URL(s), {len(attachments)} attachment(s), {warned} with warnings, {len(mismatches)} misleading link(s), "
             f"auth(spf={auth['spf']}, dkim={auth['dkim']}, dmarc={auth['dmarc']}), taint_flagged={taint['flagged']}."
         ),
         data={
@@ -401,8 +441,9 @@ def inspect_eml(root: Path, *, path: str, max_body_chars: int) -> Result:
             },
             "url_count": len(urls),
             "urls": [_clip(url) for url in urls[:cap]],
+            "misleading_links": [{k: _clip(v) for k, v in m.items()} for m in mismatches[:cap]],
             "attachment_count": len(attachments),
-            "disguised_attachment_count": disguised,
+            "attachment_warning_count": warned,
             "attachments": [{**a, "filename": _clip(a["filename"])} for a in attachments[:cap]],
             "embedded_message_count": len(embedded),
             "embedded_messages": [
@@ -467,15 +508,50 @@ _ATTACK = {
     "audit_log_cleared": "T1685.005",
     "group_member_added": "T1098.007",
     "kerberoasting_rc4_ticket": "T1558.003",
+    "log_clear_command": "T1685.005",
     "office_spawned_interpreter": "T1204.002",
+    "recovery_disabled": "T1490",
     "scheduled_task_created": "T1053.005",
     "service_installed": "T1543.003",
     "startup_folder_file": "T1547.001",
     "suspicious_scriptblock": "T1059.001",
+    "system_binary_proxy": "T1218",
 }
+
+
+def _all_of(*parts: str) -> str:
+    """Match when every part appears anywhere, in linear time."""
+    return r"\A" + "".join(rf"(?=[\s\S]*?{part})" for part in parts)
+
+
 _SUSP_CMD_RE = re.compile(
-    r"(?i)(?:-enc\b|-encodedcommand\b|frombase64string|invoke-expression|\biex\b|downloadstring|certutil[^\r\n]*-urlcache)"
+    r"(?i)-enc\b|-encodedcommand\b|frombase64string|invoke-expression|\biex\b|downloadstring|"
+    + _all_of(r"\b(?:powershell|pwsh)\b", r"\s[-/]e(?:c|n\w*)?\s+[a-z0-9+/=]{8,}")
+    + "|"
+    + _all_of("certutil", "-urlcache")
 )
+_COMMAND_LEADS = {
+    "suspicious_commandline": _SUSP_CMD_RE,
+    "system_binary_proxy": re.compile(
+        "(?i)"
+        + _all_of(r"\bmshta\b", "(?:https?|javascript|vbscript):")
+        + "|"
+        + _all_of(r"\bregsvr32\b", r"(?:/i:\s*https?:|\bscrobj\b)")
+        + "|"
+        + _all_of(r"\brundll32\b", "javascript:")
+    ),
+    "recovery_disabled": re.compile(
+        "(?i)"
+        + _all_of(r"\bvssadmin\b", r"\b(?:delete|resize)\s+shadow")
+        + "|"
+        + _all_of(r"\bwmic\b", "shadowcopy", r"\bdelete\b")
+        + "|"
+        + _all_of(r"\bbcdedit\b", r"recoveryenabled\s+no\b")
+        + "|"
+        + _all_of(r"\bwbadmin\b", r"\bdelete\b")
+    ),
+    "log_clear_command": re.compile(r"(?i)\bwevtutil(?:\.exe)?[\"']?\s+(?:cl|clear-log)\b|\bclear-eventlog\b"),
+}
 _SUSP_SCRIPT_RE = re.compile(
     r"(?i)(?:amsiutils|amsiinitfailed|net\.webclient|downloadfile|reflection\.assembly\]::load|virtualalloc"
     r"|invoke-mimikatz|sekurlsa|minidumpwritedump|set-mppreference[^\r\n]*-disable|add-mppreference[^\r\n]*-exclusion)"
@@ -503,7 +579,7 @@ def detect_leads(event: dict[str, Any]) -> list[str]:
         startup = bool(_STARTUP_RE.search(field("targetfilename")))
         checks = {
             1: {
-                "suspicious_commandline": _SUSP_CMD_RE.search(field("commandline")),
+                **{lead: pattern.search(field("commandline")) for lead, pattern in _COMMAND_LEADS.items()},
                 "office_spawned_interpreter": interpreter and _OFFICE_RE.search(field("parentimage")),
             },
             3: {"interpreter_public_connection": interpreter and classify_ip_scope(field("destinationip")) == "Public"},
@@ -515,6 +591,9 @@ def detect_leads(event: dict[str, Any]) -> list[str]:
         }.get(event_id, {})
         return [lead for lead, hit in checks.items() if hit]
 
+    if event_id == 4688:
+        return [lead for lead, pattern in _COMMAND_LEADS.items() if pattern.search(field("commandline"))]
+
     service = field("servicename").lower()
     script = field("scriptblocktext")
     checks = {
@@ -523,7 +602,6 @@ def detect_leads(event: dict[str, Any]) -> list[str]:
             "suspicious_scriptblock",
             "powershell" in provider and (_SUSP_CMD_RE.search(script) or _SUSP_SCRIPT_RE.search(script)),
         ),
-        4688: ("suspicious_commandline", _SUSP_CMD_RE.search(field("commandline"))),
         4768: (
             "asrep_roasting_no_preauth",
             field("status") in ("0x0", "0")
@@ -680,6 +758,12 @@ def inspect_evtx(
 _TIME_KEYS = ("timestamp", "time_utc", "timecreated", "datetime", "utc", "time", "date", "fecha")
 _SLASH_DATE_RE = re.compile(r"(?<![\d/])(\d{1,2})/(\d{1,2})/\d{4}(?!\d)")
 _CLOCK_FORMATS = ("%H:%M:%S", "%H:%M:%S.%f", "%H:%M", "%I:%M:%S %p", "%I:%M %p")
+_STAMP_RE = re.compile(
+    r"\d{4}[-/]\d\d[-/]\d\d[T ]\d\d:\d\d(?::\d\d(?:[.,]\d+)?)?(?:Z|[+-]\d\d:?\d\d)?"
+    r"|\d{1,2}/\d{1,2}/\d{4},? \d{1,2}:\d\d(?::\d\d)?(?:\s?[ap]\.?\s?m\b\.?)?",
+    re.IGNORECASE,
+)
+_DATA_ROW_RE = re.compile(r"\d:\d\d|\d{4}-\d\d-\d\d|\b\d{10}(?:\d{3})?\b")
 _EPOCH_RE = re.compile(r"\d{10}(?:\.\d+)?|\d{13}")
 
 
@@ -757,14 +841,23 @@ def _rows(text: str, ext: str, rel: str, notes: list[str]) -> Iterator[tuple[int
             fields = row.items() if isinstance(row, dict) else ()
             yield number, {key: "" if value is None else str(value) for key, value in fields}
         return
-    header = text[:4096].partition("\n")[0]
-    reader = csv.DictReader(
-        io.StringIO(text, newline=""),
-        delimiter="\t" if ext == ".tsv" else max(",\t;|", key=header.count),
-        restkey="extra_columns",
+    first, second = [*text[:8192].splitlines(), "", ""][:2]
+    delimiter = "\t" if ext == ".tsv" else max(",\t;|", key=first.count)
+    has_header = not _DATA_ROW_RE.search(first)
+    if ext in (".txt", ".log") and not (has_header and 0 < first.count(delimiter) <= second.count(delimiter)):
+        for number, line in enumerate(io.StringIO(text, newline=None), start=1):
+            if line.strip():
+                stamp = _STAMP_RE.search(line)
+                yield number, {"time": stamp.group(0) if stamp else "", "message": line.strip()}
+        return
+    names = (
+        None
+        if has_header
+        else [f"column_{n}" for n in range(1, len(next(csv.reader([first], delimiter=delimiter))) + 1)]
     )
+    reader = csv.DictReader(io.StringIO(text, newline=""), names, delimiter=delimiter, restkey="extra_columns")
     try:
-        for number, row in enumerate(reader, start=2):
+        for number, row in enumerate(reader, start=2 if has_header else 1):
             yield (
                 number,
                 {str(key): " ".join(value) if isinstance(value, list) else value or "" for key, value in row.items()},
@@ -788,7 +881,7 @@ def build_timeline(
     for name in files:
         target = resolve_evidence(root, name, max_bytes=LIMITS["timeline_file_bytes"])
         rel, ext = target.relative_to(root).as_posix(), target.suffix.lower()
-        if ext not in (".jsonl", ".csv", ".tsv", ".txt"):
+        if ext not in (".jsonl", ".csv", ".tsv", ".txt", ".log"):
             raise GuardError("INVALID_PATH", f"unsupported log extension for build_timeline: {rel}")
         hashes[rel] = _hash_file(target)
         text = _read_log(target, rel, notes)

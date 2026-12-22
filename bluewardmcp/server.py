@@ -94,7 +94,7 @@ TOOLS: dict[str, dict[str, Any]] = {
         "path",
     ),
     "build_timeline": _tool(
-        "Correlate CSV, TSV, TXT or JSONL logs inside the evidence root around one identity and optional aliases "
+        "Correlate CSV, TSV, TXT, LOG or JSONL logs inside the evidence root around one identity and optional aliases "
         "into a UTC timeline.",
         {
             "files": {"type": "array", "items": _STRING, "minItems": 1, "maxItems": 25},

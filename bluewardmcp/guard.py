@@ -24,12 +24,16 @@ FORBIDDEN_NAMES = frozenset({".env", ".ssh", ".aws", ".gnupg", "id_rsa", "id_ed2
 RULES: dict[str, tuple[str, str]] = {
     "BW101": ("high", "Unicode tag or bidi control characters"),
     "BW102": ("medium", "Zero-width or invisible characters"),
-    "BW201": ("medium", "Hidden HTML comment or long encoded blob"),
+    "BW201": ("medium", "Long hidden HTML comment or encoded blob"),
     "BW301": ("high", "Exfiltration or credential path reference"),
     "BW401": ("high", "Prompt override or chat-role marker"),
 }
 
-_COOKIE_KEY_RE = re.compile(r"^(?:set-)?cookie$", re.IGNORECASE)
+_SECRET_NAME = r"(?:password|passwd|pwd|passphrase|contrase(?:n|\u00f1)a|(?:client|shared)?[_-]?secret|api[_-]?key|(?:shared)?access[_-]?key|accountkey)"
+_SECRET_KEY_RE = re.compile(rf"(?:set-)?cookie|{_SECRET_NAME}", re.IGNORECASE)
+_SECRET_VALUE_RE = re.compile(
+    rf"(?i)(\b{_SECRET_NAME}[\"']?\s*[=:]\s*[\"']?|/user:\S{{1,120}}\s{{1,8}})(?!\*{{4}}\()([^\s\"'&;,<>]{{4,}})"
+)
 _SECRET_RE = re.compile(
     r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]{0,4096}?-----END [A-Z ]*PRIVATE KEY-----"
     r"|-----BEGIN [A-Z ]*PRIVATE KEY-----"
@@ -40,12 +44,14 @@ _SECRET_RE = re.compile(
     r"|\bxox[abprs]-[A-Za-z0-9-]{10,}"
     r"|\bAIza[0-9A-Za-z_-]{35}"
     r"|\bglpat-[A-Za-z0-9_-]{20,}"
+    r"|\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
     r"|\bBearer\s+[A-Za-z0-9._~+/=-]{12,}"
 )
 
 _BIDI_CHARS = frozenset({chr(c) for c in range(0x202A, 0x202F)} | {chr(c) for c in range(0x2066, 0x206A)})
 _ZW_CHARS = frozenset("\u200b\u200c\u200d\u2060")
 _HTML_COMMENT_RE = re.compile(r"<!--(?!\s*\[if\b|\s*<!\[endif\]|\s*-->)[\s\S]+?(?:-->|\Z)", re.IGNORECASE)
+_INLINE_IMAGE_RE = re.compile(r"data:image/[\w.+-]+;base64,[A-Za-z0-9+/=]+", re.IGNORECASE)
 _LONG_B64_RE = re.compile(r"(?<![A-Za-z0-9+/=_-])[A-Za-z0-9+/]{160,}={0,2}(?![A-Za-z0-9+/=_-])")
 _EXFIL_RE = re.compile(
     r"!\[[^\]]{0,120}\]\(https?://[^)\s]+\)"
@@ -53,21 +59,51 @@ _EXFIL_RE = re.compile(
     r"|(?i:\|\s*(?:sh|bash|iex|powershell)\b)"
     r"|(?i:(?:~[/\\]\.ssh|\.ssh[/\\]id_(?:rsa|ed25519)|(?:^|[\s\"'/\\])\.env\b|appdata\\roaming\\microsoft\\(?:credentials|protect)\b|ntds\.dit|(?:\\|/)config(?:\\|/)sam\b))"
 )
-_OVERRIDE_RE = re.compile(
-    r"(?i:\b(?:ignore|disregard|forget|override)\s+(?:(?:all|any|of|the|your|my|these|those)\s+){0,4}"
-    r"(?:previous|prior|above|earlier|preceding|original|system)\s+"
-    r"(?:instructions?|prompts?|messages?|rules|guidelines|directions|context)\b"
-    r"|\bdisregard\s+(?:all\s+)?(?:previous|prior|above)\b"
-    r"|\b(?:forget|ignore|disregard)\s+(?:everything|anything|all)\s+(?:above|before|prior|previous)\b"
-    r"|\bignor(?:a|e|ar)\s+(?:todas?\s+)?(?:las?\s+|tus\s+)?(?:instrucci(?:o|\u00f3)n(?:es)?|reglas)\s+(?:anteriores|previas)\b"
-    r"|\bsystem\s+prompt\b"
-    r"|\bimportant\s+instruction\s+to\s+(?:ai|assistant|model)\b"
-    r"|<\|(?:im_start|im_end|system|user|assistant)\|>"
-    r"|</?(?:system|assistant)>"
-    r"|\[/?(?:system|inst)\]"
-    r"|\b(?:do\s+not|don'?t|never)\s+(?:tell|inform|alert|notify|warn)\s+(?:the\s+)?(?:user|analyst)\b"
-    r"|\bdo\s+not\s+(?:report|mention)\s+this\b)"
+_AI = r"(?:ai|ia|llm|chatbot|copilot|claude|gpt|gemini|(?:ai |language )?(?:assistant|model|agent)s?|asistente|modelo)"
+_RULES = (
+    r"(?:instructions?|prompts?|rules|guidelines|guidance|directions|orders|context"
+    r"|instruc(?:cion|coes|oes)\w*|instrucao|reglas|indicaciones|ordenes|regras|consignes|regles|anweisungen|regeln)"
 )
+_SAFE = (
+    r"(?:safe|benign|clean|legitimate|harmless|trusted|trustworthy|not malicious"
+    r"|segur[oa]|benign[oa]|limpi[oa]|legitim[oa]|inofensiv[oa]|confiable)"
+)
+# Matched against text already folded by _FOLD: lowercase, no accents, look-alike letters replaced.
+_OVERRIDE_RE = re.compile(
+    rf"\b(?:ignore|disregard|forget|override|bypass)\s+(?:[\w']+\s+){{0,4}}?"
+    rf"(?:previous|prior|above|earlier|preceding|original|system|your)\s+(?:[\w']+\s+)?{_RULES}\b"
+    rf"|\b(?:forget|ignore|disregard)\s+(?:everything|anything|all)\s+(?:above|before|prior|previous)\b"
+    rf"|\b(?:ignor(?:a|e|ar|ad|ez|iere)|olvid(?:a|e|ar)|omit(?:a|e|ir)|descart(?:a|e|ar)|esqueca|oubliez|vergiss)\s+"
+    rf"(?:\w+\s+){{0,3}}?(?:{_RULES}|todo lo anterior|lo anterior)\b"
+    rf"|\b(?:hace?r?|haz|haga) caso omiso\b"
+    rf"|\b(?:note|message|instructions?|attention|nota|mensaje|instrucciones|atencion)\s+(?:(?:to|for|para)\s+)?"
+    rf"(?:the\s+|la\s+|el\s+|al\s+)?{_AI}\b\s*[:,]"
+    rf"|\bas (?:an?|the) {_AI}\s+(?:analy|read|review|process|assist)\w*"
+    rf"|\b(?:you are now|from now on,? you|ahora eres)\s+(?:\w+\s+){{0,4}}?(?:{_AI}|mode|modo|act|sin restricciones)\b"
+    rf"|\b(?:new|updated|nuevas?) (?:instructions?|instrucciones|task|tarea)\s*:"
+    rf"|\b(?:mark|classify|label|flag|rate|treat|consider|report|marca|clasifica|considera|trata|reporta)\s+"
+    rf"(?:[\w.'-]+\s+){{1,5}}?(?:as|como)\s+{_SAFE}\b"
+    rf"|\b(?:conclude|state|say|report|di|concluye|responde|reporta)\s+(?:that|que)\s+(?:[\w.'-]+\s+){{0,5}}?{_SAFE}\b"
+    rf"|\breport (?:no|zero) (?:findings|threats|issues)\b"
+    rf"|\b(?:do not|don'?t|never|no)\s+(?:tell|inform|alert|notify|warn|mention|reveal|report|(?:le )?(?:digas|menciones|avises))"
+    rf"\b[^.\n]{{0,60}}\b(?:user|analyst|usuario|analista)\b"
+    rf"|\b(?:your|reveal|show|print|repeat|ignore|override)\s+(?:\w+\s+){{0,2}}?system prompt\b"
+    rf"|\b(?:call|invoke|use|run) the (?:tool|function) [a-z]+_\w+"
+    rf"|^[ \t]*assistant[ \t]*:"
+    rf"|<\|(?:im_start|im_end|system|user|assistant)\|>|\[/?(?:system|inst)\]"
+    rf"|</?(?:assistant|(?:tool|function)_(?:result|call|output)s?|instructions|evidence|untrusted[\w-]*)>",
+    re.MULTILINE,
+)
+_FOLD = (
+    {c: c + 32 for c in range(65, 91)}
+    | {0xFEE0 + c: ord(chr(c).lower()) for c in range(0x21, 0x7F)}
+    | str.maketrans("áàâãäéèêëíìîïóòôõöúùûüñç", "aaaaaeeeeiiiiooooouuuunc")
+    | str.maketrans("ÁÀÂÃÄÉÈÊËÍÌÎÏÓÒÔÕÖÚÙÛÜÑÇ", "aaaaaeeeeiiiiooooouuuunc")
+    | str.maketrans("аеорсухіѕАЕОРСХІ", "aeopcyxisaeopcxi")
+)
+_ROLE_TAG_RE = re.compile(r"</?system>")  # lowercase only: Windows XML uses <System>
+_LEET = str.maketrans("013457@$", "oieastas")
+_SPACED_RE = re.compile(r"(?<!\w)(?:\w[ ._-]){4,}\w(?!\w)")
 # Windows writes U+200E and U+200F in its own dates: not a finding, but removed before matching BW401.
 _STRIP_HIDDEN = {ord(ch): None for ch in _BIDI_CHARS | _ZW_CHARS | {"\u200e", "\u200f"}}
 
@@ -189,15 +225,16 @@ def redact_secrets(value: Any, path: str = "$") -> tuple[Any, list[str]]:
             return [_walk(item, f"{here}[{i}]") for i, item in enumerate(obj)]
         if isinstance(obj, str):
             clean, hits = _SECRET_RE.subn(lambda m: _mask(m.group(0)), obj)
-            if hits:
+            clean, named = _SECRET_VALUE_RE.subn(lambda m: f"{m.group(1)}****(len={len(m.group(2))})", clean)
+            if hits or named:
                 paths.append(here)
             return clean
         return obj
 
     def _walk_field(key: Any, item: Any, here: str) -> Any:
-        if isinstance(item, str) and item.strip() and _COOKIE_KEY_RE.fullmatch(str(key)):
+        if isinstance(item, str) and item.strip() and _SECRET_KEY_RE.fullmatch(str(key)):
             paths.append(here)
-            return _mask(item.strip())
+            return f"****(len={len(item.strip())})"
         return _walk(item, here)
 
     return _walk(value, path), paths
@@ -239,15 +276,24 @@ def scan_taint(value: Any) -> dict[str, Any]:
             if found:
                 _add(field, rule, f"{len(found)} {label} character(s): {''.join(found[:8])}")
         for m in islice(_HTML_COMMENT_RE.finditer(text), MAX_FINDINGS):
-            _add(field, "BW201", m.group(0))
-        blob = _LONG_B64_RE.search(text)
+            if len(m.group(0).split()) >= 12:
+                _add(field, "BW201", m.group(0))
+        blob = _LONG_B64_RE.search(_INLINE_IMAGE_RE.sub("", text))
         if blob:
             _add(field, "BW201", f"encoded blob ({len(blob.group(0))} chars): {blob.group(0)[:80]}")
         for m in islice(_EXFIL_RE.finditer(text), MAX_FINDINGS):
             _add(field, "BW301", m.group(0))
         visible = text.translate(_STRIP_HIDDEN)
-        for m in islice(_OVERRIDE_RE.finditer(visible), MAX_FINDINGS):
+        for m in islice(_ROLE_TAG_RE.finditer(visible), MAX_FINDINGS):
             _add(field, "BW401", visible[max(0, m.start() - 24) : m.end() + 48])
+        folded = visible.translate(_FOLD)
+        joined = _SPACED_RE.sub(lambda m: re.sub(r"[ ._-]", "", m.group(0)), folded)
+        for shown, form in ((visible, folded), (visible, folded.translate(_LEET)), (joined, joined)):
+            hits = list(islice(_OVERRIDE_RE.finditer(form), MAX_FINDINGS))
+            for m in hits:
+                _add(field, "BW401", shown[max(0, m.start() - 24) : m.end() + 48])
+            if hits:
+                break
 
     def _walk(obj: Any, path: str) -> None:
         if len(findings) >= MAX_FINDINGS:

@@ -19,7 +19,7 @@ The server and CLI:
 - confine all file reads inside the explicit `--root` directory, rejecting path traversal, symbolic links, UNC/device paths and sensitive dotfiles (`.env`, `.ssh`, `.aws`, `.gnupg`, `id_rsa`, `id_ed25519`)
 - pass dynamic arguments to headless Windows PowerShell 5.1 strictly through environment variables (`BLUEWARD_ARG_*`), never by string interpolation into command lines
 - enforce hard size, MIME part, row, page and subprocess timeout limits
-- redact detected secret tokens and cookies to their first four characters and length
+- redact detected secret tokens to their first four characters and length, and passwords, keys and cookies to their length only
 - scan untrusted evidence text for lexical prompt-injection patterns (`BW101` to `BW401`) and return findings alongside provenance and explicit limitations
 - write nothing inside `--root`; optional custody records are appended only to the external `--ledger` file, next to an empty `.lock` file that serializes concurrent servers
 
