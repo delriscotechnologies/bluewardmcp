@@ -6,7 +6,7 @@
 
 ---
 
-bluewardmcp exposes local email, event log, timeline and network triage tools over the Model Context Protocol (MCP) and as a standalone offline CLI. Every response uses a uniform `evidence_v1` envelope with provenance, explicit limitations, secret redaction, lexical prompt-injection taint detection and an optional SHA-256 hash-chained custody ledger.
+bluewardmcp exposes local email, event log, timeline and network triage tools over the Model Context Protocol (MCP `2026-07-28` and earlier) and as a standalone offline CLI. Every response uses a uniform `evidence_v1` envelope with provenance, explicit limitations, secret redaction, lexical prompt-injection taint detection and an optional SHA-256 hash-chained custody ledger.
 
 It modifies no files inside the evidence root, executes no extracted content, makes no outbound internet requests and calls no language model.
 
@@ -86,10 +86,10 @@ The server also exposes three MCP investigation playbooks (`prompts/list`): `tri
 
 ## Output
 
-Offline CLI commands print JSON envelopes or verification results directly:
+Offline CLI commands print JSON envelopes or verification results directly. Repeat `--arg` for more arguments and separate list values with commas (`--arg event_ids=4624,4625`):
 
 ```powershell
-.\.venv\Scripts\bluewardmcp.exe run inspect_eml --root C:\cases\case-01\evidence --args '{"path":"suspicious.eml"}' --ledger C:\cases\case-01\ledger.jsonl
+.\.venv\Scripts\bluewardmcp.exe run inspect_eml --root C:\cases\case-01\evidence --arg path=suspicious.eml --ledger C:\cases\case-01\ledger.jsonl
 .\.venv\Scripts\bluewardmcp.exe verify C:\cases\case-01\ledger.jsonl
 .\.venv\Scripts\bluewardmcp.exe rules
 ```

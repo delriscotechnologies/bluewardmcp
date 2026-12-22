@@ -15,7 +15,10 @@ from bluewardmcp.collectors import (
 )
 from bluewardmcp.guard import GuardError, Ledger, Result, make_envelope, resolve_root, strict_loads
 
-SUPPORTED_PROTOCOLS = ("2025-03-26", "2024-11-05")
+LATEST_PROTOCOL = "2026-07-28"
+HANDSHAKE_PROTOCOLS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
+SERVER_INFO = {"name": "bluewardmcp", "version": __version__}
+CAPABILITIES: dict[str, Any] = {"tools": {}, "prompts": {}}
 
 SERVER_INSTRUCTIONS = (
     "bluewardmcp is a read-only Windows Blue Team MCP server. "
@@ -218,13 +221,24 @@ def handle_message(msg: dict[str, Any], *, root: Path, ledger: Ledger | None) ->
         return None
     method = msg.get("method")
     params = msg["params"] if isinstance(msg.get("params"), dict) else {}
+    meta = params["_meta"] if isinstance(params.get("_meta"), dict) else {}
+    version = meta.get("io.modelcontextprotocol/protocolVersion")
+    if version is not None and version not in (LATEST_PROTOCOL, *HANDSHAKE_PROTOCOLS):
+        supported = [LATEST_PROTOCOL, *HANDSHAKE_PROTOCOLS]
+        return _error(msg["id"], -32022, "Unsupported protocol version", {"supported": supported, "requested": version})
     try:
         if method == "initialize":
             requested = params.get("protocolVersion")
             result: dict[str, Any] = {
-                "protocolVersion": requested if requested in SUPPORTED_PROTOCOLS else SUPPORTED_PROTOCOLS[0],
-                "capabilities": {"tools": {}, "prompts": {}},
-                "serverInfo": {"name": "bluewardmcp", "version": __version__},
+                "protocolVersion": requested if requested in HANDSHAKE_PROTOCOLS else HANDSHAKE_PROTOCOLS[0],
+                "capabilities": CAPABILITIES,
+                "serverInfo": SERVER_INFO,
+                "instructions": SERVER_INSTRUCTIONS,
+            }
+        elif method == "server/discover":
+            result = {
+                "supportedVersions": [LATEST_PROTOCOL, *HANDSHAKE_PROTOCOLS],
+                "capabilities": CAPABILITIES,
                 "instructions": SERVER_INSTRUCTIONS,
             }
         elif method == "ping":
@@ -252,11 +266,16 @@ def handle_message(msg: dict[str, Any], *, root: Path, ledger: Ledger | None) ->
         return _error(msg["id"], -32602, str(exc))
     except Exception as exc:
         return _error(msg["id"], -32603, f"Internal error: {exc}")
+    if version == LATEST_PROTOCOL or method == "server/discover":
+        result |= {"resultType": "complete", "_meta": {"io.modelcontextprotocol/serverInfo": SERVER_INFO}}
+        if method in ("server/discover", "tools/list", "prompts/list"):
+            result |= {"ttlMs": 60_000, "cacheScope": "private"}
     return {"jsonrpc": "2.0", "id": msg["id"], "result": result}
 
 
-def _error(req_id: Any, code: int, message: str) -> dict[str, Any]:
-    return {"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}}
+def _error(req_id: Any, code: int, message: str, data: Any = None) -> dict[str, Any]:
+    error = {"code": code, "message": message} | ({"data": data} if data else {})
+    return {"jsonrpc": "2.0", "id": req_id, "error": error}
 
 
 def serve_stdio(root: Path, ledger: Ledger | None = None) -> int:

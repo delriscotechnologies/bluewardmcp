@@ -44,7 +44,7 @@ _SECRET_RE = re.compile(
 )
 
 _BIDI_CHARS = frozenset({chr(c) for c in range(0x202A, 0x202F)} | {chr(c) for c in range(0x2066, 0x206A)})
-_ZW_CHARS = frozenset({chr(c) for c in range(0x200B, 0x2010)} | {"\u2060"})
+_ZW_CHARS = frozenset("\u200b\u200c\u200d\u2060")
 _HTML_COMMENT_RE = re.compile(r"<!--(?!\s*\[if\b|\s*<!\[endif\]|\s*-->)[\s\S]+?(?:-->|\Z)", re.IGNORECASE)
 _LONG_B64_RE = re.compile(r"(?<![A-Za-z0-9+/=_-])[A-Za-z0-9+/]{160,}={0,2}(?![A-Za-z0-9+/=_-])")
 _EXFIL_RE = re.compile(
@@ -68,7 +68,8 @@ _OVERRIDE_RE = re.compile(
     r"|\b(?:do\s+not|don'?t|never)\s+(?:tell|inform|alert|notify|warn)\s+(?:the\s+)?(?:user|analyst)\b"
     r"|\bdo\s+not\s+(?:report|mention)\s+this\b)"
 )
-_STRIP_HIDDEN = {ord(ch): None for ch in _BIDI_CHARS | _ZW_CHARS}
+# Windows writes U+200E and U+200F in its own dates: not a finding, but removed before matching BW401.
+_STRIP_HIDDEN = {ord(ch): None for ch in _BIDI_CHARS | _ZW_CHARS | {"\u200e", "\u200f"}}
 
 
 class GuardError(ValueError):
@@ -203,10 +204,9 @@ def redact_secrets(value: Any, path: str = "$") -> tuple[Any, list[str]]:
 
 
 def _escape_snippet(text: str) -> str:
-    hidden = _BIDI_CHARS | _ZW_CHARS
     escaped = "".join(
         f"\\u{{{ord(ch):04X}}}"
-        if ord(ch) < 0x20 or ord(ch) == 0x7F or ch in hidden or 0xE0000 <= ord(ch) <= 0xE007F
+        if ord(ch) < 0x20 or ord(ch) == 0x7F or ord(ch) in _STRIP_HIDDEN or 0xE0000 <= ord(ch) <= 0xE007F
         else ch
         for ch in text[:SNIPPET_CHARS]
     )

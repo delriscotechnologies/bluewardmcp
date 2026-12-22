@@ -79,7 +79,11 @@ def _hash_file(path: Path) -> str:
 def _run_ps(script: str, arguments: dict[str, Any]) -> dict[str, Any]:
     if sys.platform != "win32":
         raise GuardError("WINDOWS_REQUIRED", "this collector requires Windows PowerShell 5.1")
-    prelude = "$ErrorActionPreference = 'Stop'; [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+    # MCP clients start servers without PSModulePath; unset, PowerShell scans every installed module on each call.
+    prelude = (
+        "$ErrorActionPreference = 'Stop'; $env:PSModulePath = \"$PSHOME\\Modules\"; "
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+    )
     seconds = LIMITS["powershell_timeout_seconds"]
     try:
         proc = subprocess.run(
@@ -94,6 +98,7 @@ def _run_ps(script: str, arguments: dict[str, Any]) -> dict[str, Any]:
                 prelude + script,
             ],
             env={**os.environ, **{f"BLUEWARD_ARG_{key}": str(value) for key, value in arguments.items()}},
+            stdin=subprocess.DEVNULL,  # the inherited pipe carries MCP messages
             capture_output=True,
             encoding="utf-8",
             errors="replace",

@@ -4,10 +4,11 @@ import argparse
 import json
 import sys
 from collections.abc import Sequence
+from typing import Any
 
 from bluewardmcp import __version__
 from bluewardmcp.collectors import LIMITS
-from bluewardmcp.guard import RULES, GuardError, Ledger, resolve_ledger_path, resolve_root, strict_loads, verify_ledger
+from bluewardmcp.guard import RULES, GuardError, Ledger, resolve_ledger_path, resolve_root, verify_ledger
 from bluewardmcp.server import TOOLS, dispatch_tool, serve_stdio
 
 
@@ -26,7 +27,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("serve", parents=[shared], help="start the MCP server over stdio (requires --root)")
     run = sub.add_parser("run", parents=[shared], help="run one read-only triage tool offline and print JSON")
     run.add_argument("tool", choices=TOOLS, metavar="TOOL", help=f"one of: {', '.join(TOOLS)}")
-    run.add_argument("--args", default="{}", metavar="JSON", help="JSON object of tool arguments")
+    run.add_argument("--arg", action="append", default=[], metavar="NAME=VALUE", help="tool argument; repeat as needed")
 
     verify = sub.add_parser("verify", help="verify the SHA-256 hash chain of a ledger file")
     verify.add_argument("ledger", metavar="LEDGER", help="path to ledger.jsonl")
@@ -36,6 +37,24 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("rules", help="list tools, taint rules and resource limits as JSON")
     return parser
+
+
+def _convert(spec: dict[str, Any], text: str) -> Any:
+    if spec["type"] == "array":
+        return [_convert(spec["items"], item.strip()) for item in text.split(",")]
+    if spec["type"] == "integer" and text.isdecimal():
+        return int(text)
+    return {"true": True, "false": False}.get(text.lower(), text) if spec["type"] == "boolean" else text
+
+
+def _tool_arguments(tool: str, pairs: list[str]) -> dict[str, Any]:
+    specs = TOOLS[tool]["inputSchema"]["properties"]
+    arguments = {}
+    for name, equals, text in (pair.partition("=") for pair in pairs):
+        if not equals:
+            raise ValueError(f"--arg must look like NAME=VALUE: {name}")
+        arguments[name] = _convert(specs.get(name, {"type": "string"}), text)
+    return arguments
 
 
 def _print(value: object) -> None:
@@ -67,10 +86,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.command == "serve":
             return serve_stdio(root, ledger)
 
-        tool_args = strict_loads(args.args)
-        if not isinstance(tool_args, dict):
-            raise ValueError("--args must be a JSON object")
-        envelope = dispatch_tool(args.tool, tool_args, root=root, ledger=ledger)
+        envelope = dispatch_tool(args.tool, _tool_arguments(args.tool, args.arg), root=root, ledger=ledger)
         _print(envelope)
         if envelope["status"] == "failed":
             return 2
