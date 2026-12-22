@@ -18,7 +18,7 @@ from collections import Counter
 from collections.abc import Iterator
 from datetime import datetime, timezone
 from itertools import islice
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any
 
 from bluewardmcp.guard import (
@@ -199,6 +199,11 @@ _AUTH_MECH_RE = re.compile(r"\s*(spf|dkim|dmarc)(?:\s*/\s*\d+)?\s*=\s*([a-z0-9_-
 _AUTH_RESULTS = frozenset(
     {"pass", "fail", "softfail", "neutral", "none", "temperror", "permerror", "bestguesspass", "policy"}
 )
+_PROGRAM_EXTS = frozenset({".exe", ".dll", ".scr", ".com", ".pif", ".cpl", ".sys", ".ocx"})
+_SCRIPT_EXTS = frozenset({".js", ".jse", ".vbs", ".vbe", ".wsf", ".hta", ".bat", ".cmd", ".ps1", ".lnk", ".msi"})
+_DOCUMENT_EXTS = frozenset(
+    {".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".rtf", ".txt", ".csv", ".jpg", ".jpeg", ".png", ".zip"}
+)
 
 
 def _decode(data: bytes, charset: str | None) -> str:
@@ -219,6 +224,16 @@ def _header_text(raw: Any) -> str:
 
 def _header(msg: email.message.Message, name: str) -> str:
     return _header_text(msg.get(name, ""))
+
+
+def _disguise(filename: str, content: bytes) -> str | None:
+    *_, previous, last = ["", "", *(part.strip().lower() for part in PureWindowsPath(filename.rstrip(" .")).suffixes)]
+    header = int.from_bytes(content[60:64], "little")
+    if content[:2] == b"MZ" and content[header : header + 4] == b"PE\0\0" and last not in _PROGRAM_EXTS:
+        return f"Windows program with {last or 'no'} extension"
+    if last in _PROGRAM_EXTS | _SCRIPT_EXTS and previous in _DOCUMENT_EXTS:
+        return f"{last} file named like a {previous} document"
+    return None
 
 
 def _domain(address: str) -> str:
@@ -332,17 +347,19 @@ def inspect_eml(root: Path, *, path: str, max_body_chars: int) -> Result:
                 ]
             continue
         content = part.get_payload(decode=True) or b""
-        filename = part.get_filename()
+        filename = _header_text(part.get_filename() or "")
+        warning = _disguise(filename, content)
         attached = part.get_content_disposition() == "attachment" or (
-            filename and ctype not in ("text/plain", "text/html")
+            filename and (warning or ctype not in ("text/plain", "text/html"))
         )
         if attached:
             attachments.append(
                 {
-                    "filename": _header_text(filename or "(unnamed)"),
+                    "filename": filename or "(unnamed)",
                     "content_type": ctype,
                     "size_bytes": len(content),
                     "sha256": hashlib.sha256(content).hexdigest(),
+                    "warning": warning,
                 }
             )
         if ctype in ("text/plain", "text/html", "image/svg+xml"):
@@ -363,11 +380,12 @@ def inspect_eml(root: Path, *, path: str, max_body_chars: int) -> Result:
             "text_parts": [text[:100_000] for text in texts],
         }
     )
+    disguised = sum(a["warning"] is not None for a in attachments)
     cap = LIMITS["listed_items"]
     rel = target.relative_to(root).as_posix()
     return Result(
         summary=(
-            f"Parsed {rel}: {len(urls)} URL(s), {len(attachments)} attachment(s), "
+            f"Parsed {rel}: {len(urls)} URL(s), {len(attachments)} attachment(s), {disguised} disguised, "
             f"auth(spf={auth['spf']}, dkim={auth['dkim']}, dmarc={auth['dmarc']}), taint_flagged={taint['flagged']}."
         ),
         data={
@@ -384,6 +402,7 @@ def inspect_eml(root: Path, *, path: str, max_body_chars: int) -> Result:
             "url_count": len(urls),
             "urls": [_clip(url) for url in urls[:cap]],
             "attachment_count": len(attachments),
+            "disguised_attachment_count": disguised,
             "attachments": [{**a, "filename": _clip(a["filename"])} for a in attachments[:cap]],
             "embedded_message_count": len(embedded),
             "embedded_messages": [
@@ -413,6 +432,7 @@ SYSMON_EVENT_IDS = (1, 3, 11, 22)
 DEFAULT_EVENT_IDS = (
     *SYSMON_EVENT_IDS,
     1102,
+    1116,
     4104,
     4624,
     4625,
@@ -423,9 +443,9 @@ DEFAULT_EVENT_IDS = (
     4720,
     4728,
     4732,
+    4740,
     4768,
     4769,
-    4776,
     7045,
 )
 _LEAD_BY_ID = {
@@ -433,11 +453,25 @@ _LEAD_BY_ID = {
     4625: "failed_logon",
     4648: "explicit_credentials_logon",
     4672: "special_privileges_assigned",
-    4698: "persistence_created",
-    4720: "account_or_privileged_group_change",
-    4728: "account_or_privileged_group_change",
-    4732: "account_or_privileged_group_change",
-    7045: "persistence_created",
+    4698: "scheduled_task_created",
+    4720: "account_created",
+    4728: "group_member_added",
+    4732: "group_member_added",
+    4740: "account_locked_out",
+    7045: "service_installed",
+}
+# Only leads that point to one technique; the rest need more context.
+_ATTACK = {
+    "account_created": "T1136",
+    "asrep_roasting_no_preauth": "T1558.004",
+    "audit_log_cleared": "T1685.005",
+    "group_member_added": "T1098.007",
+    "kerberoasting_rc4_ticket": "T1558.003",
+    "office_spawned_interpreter": "T1204.002",
+    "scheduled_task_created": "T1053.005",
+    "service_installed": "T1543.003",
+    "startup_folder_file": "T1547.001",
+    "suspicious_scriptblock": "T1059.001",
 }
 _SUSP_CMD_RE = re.compile(
     r"(?i)(?:-enc\b|-encodedcommand\b|frombase64string|invoke-expression|\biex\b|downloadstring|certutil[^\r\n]*-urlcache)"
@@ -484,6 +518,7 @@ def detect_leads(event: dict[str, Any]) -> list[str]:
     service = field("servicename").lower()
     script = field("scriptblocktext")
     checks = {
+        1116: ("defender_detection", "defender" in provider),
         4104: (
             "suspicious_scriptblock",
             "powershell" in provider and (_SUSP_CMD_RE.search(script) or _SUSP_SCRIPT_RE.search(script)),
@@ -624,6 +659,7 @@ def inspect_evtx(
             "event_ids_filter": list(ids) or None,
             "identity_filter": identity or None,
             "lead_counts": dict(leads),
+            "attack_techniques": {lead: _ATTACK[lead] for lead in leads if lead in _ATTACK},
             "events": events,
         },
         limitations=[

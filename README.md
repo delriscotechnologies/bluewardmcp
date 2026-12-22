@@ -6,7 +6,7 @@
 
 ---
 
-bluewardmcp lets an AI assistant investigate Windows evidence without being able to change it. It reads one evidence folder, treats everything inside as hostile, and returns JSON with hashes, limits and an `evidence_id` to cite.
+bluewardmcp lets an AI assistant investigate Windows evidence through read-only tools. It reads one evidence folder, treats everything inside as hostile, and returns JSON with hashes, limits and an `evidence_id` to cite.
 
 > Use it only on files and hosts you own or are authorized to investigate.
 
@@ -54,7 +54,7 @@ Then add it to your MCP client, with the evidence folder in `--root` and the opt
 | Tool | Purpose |
 | --- | --- |
 | `catalog_evidence` | Lists files with category, size, UTC time and SHA-256 |
-| `inspect_eml` | Reads headers, SPF/DKIM/DMARC results, URLs, attachment hashes and embedded messages |
+| `inspect_eml` | Reads headers, SPF/DKIM/DMARC results, URLs, attachment hashes, disguised programs and embedded messages |
 | `inspect_evtx` | Reads exported Windows event logs and flags triage leads |
 | `build_timeline` | Follows one identity across CSV, TSV, TXT and JSONL logs |
 | `snapshot_network` | Lists local sockets with their process, signature and matching firewall rules |
@@ -63,14 +63,18 @@ It also ships three prompts: `triage_phishing`, `investigate_identity` and `tria
 
 ### Event leads
 
-| Source | Event IDs | Flags |
-| --- | --- | --- |
-| Security | `4768`, `4769` | AS-REP roasting, Kerberoasting |
-| Security | `4625`, `4648`, `4672` | Failed logons, explicit credentials, special privileges |
-| Security | `4688`, `4720`, `4728`, `4732`, `1102` | Encoded commands, account and group changes, cleared log |
-| Security, System | `4698`, `7045` | New scheduled tasks and services |
-| PowerShell | `4104` | AMSI tampering, downloads and in-memory loading |
-| Sysmon | `1`, `3`, `11`, `22` | Office spawning shells, shell network and DNS activity, dropped files |
+| Source | Event IDs | Flags | ATT&CK |
+| --- | --- | --- | --- |
+| Security | `4768`, `4769` | AS-REP roasting, Kerberoasting | `T1558.004`, `T1558.003` |
+| Security | `4720`, `4728`, `4732` | New accounts and group members | `T1136`, `T1098.007` |
+| Security | `4625`, `4740`, `4648`, `4672` | Failed logons, lockouts, explicit credentials, special privileges | |
+| Security | `4688`, `1102` | Encoded commands, cleared log | `T1685.005` (cleared log) |
+| Security, System | `4698`, `7045` | New scheduled tasks and services | `T1053.005`, `T1543.003` |
+| PowerShell | `4104` | AMSI tampering, downloads and in-memory loading | `T1059.001` |
+| Defender | `1116` | Malware detected | |
+| Sysmon | `1`, `3`, `11`, `22` | Office spawning shells, Startup files, dropped programs, shell network and DNS activity | `T1204.002`, `T1547.001` |
+
+Only leads that point to one technique get an ATT&CK ID.
 
 ### Taint rules
 
