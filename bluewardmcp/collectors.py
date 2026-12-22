@@ -1,11 +1,9 @@
 from __future__ import annotations
 
-import concurrent.futures
 import csv
-import ctypes
 import email
 import email.header
-import email.parser
+import email.message
 import email.policy
 import email.utils
 import hashlib
@@ -14,42 +12,34 @@ import ipaddress
 import json
 import os
 import re
-import socket
-import struct
 import subprocess
 import sys
-import time
+from collections import Counter
 from collections.abc import Iterator
 from datetime import datetime, timezone
+from itertools import islice
 from pathlib import Path
 from typing import Any
 
 from bluewardmcp.guard import (
+    FORBIDDEN_NAMES,
     GuardError,
-    digest,
+    Result,
     resolve_evidence,
-    resolve_root,
-    resolve_subdir,
+    resolve_inside,
     scan_taint,
-    sha256_bytes,
-    validate_private_ipv4,
 )
 
 LIMITS: dict[str, int] = {
     "eml_bytes": 52_428_800,
-    "eml_mime_depth": 30,
     "eml_mime_parts": 10_000,
     "evtx_bytes": 209_715_200,
-    "evtx_events_returned": 200,
+    "evtx_scan_seconds": 15,
     "timeline_file_bytes": 104_857_600,
     "timeline_rows": 200_000,
-    "timeline_events_returned": 200,
     "catalog_files": 1_000,
     "catalog_hash_bytes": 104_857_600,
-    "lan_ports": 64,
     "powershell_timeout_seconds": 25,
-    "evtx_event_ids": 20,
-    "evtx_scan_seconds": 15,
     "response_chars": 80_000,
     "listed_items": 100,
     "listed_chars": 500,
@@ -57,61 +47,72 @@ LIMITS: dict[str, int] = {
 
 csv.field_size_limit(LIMITS["timeline_file_bytes"])
 
-SYSMON_EVTX_IDS: tuple[int, ...] = (1, 3, 11, 22)
 
-DEFAULT_EVTX_IDS: tuple[int, ...] = (
-    *SYSMON_EVTX_IDS,
-    1102,
-    4104,
-    4624,
-    4625,
-    4648,
-    4672,
-    4688,
-    4698,
-    4720,
-    4728,
-    4732,
-    4768,
-    4769,
-    4776,
-    7045,
-)
+def _page(items: list[Any], offset: int, limit: int, total: int | None = None) -> tuple[list[Any], dict[str, Any]]:
+    """Trim a page to the response budget and describe where the next one starts."""
+    total = len(items) if total is None else total
+    page: list[Any] = []
+    used = 0
+    for item in items[:limit]:
+        used += len(json.dumps(item))
+        if page and used > LIMITS["response_chars"]:
+            break
+        page.append(item)
+    end = offset + len(page)
+    return page, {"offset": offset, "limit": limit, "next_offset": end if page and end < total else None}
 
-DEFAULT_LAN_PORTS: tuple[int, ...] = (22, 80, 135, 139, 443, 445, 3389, 5985)
 
-_URL_RE = re.compile(r"https?://[^\s<>\"'`)\]]+", re.IGNORECASE)
-_IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
-_RECEIVED_FROM_RE = re.compile(r"(?i)\bfrom\s+([^\s();]+)")
-_AUTH_MECH_RE = re.compile(r"\s*(spf|dkim|dmarc)(?:\s*/\s*\d+)?\s*=\s*([a-z0-9_-]+)", re.IGNORECASE)
-_VALID_AUTH_RESULTS = frozenset({
-    "pass",
-    "fail",
-    "softfail",
-    "neutral",
-    "none",
-    "temperror",
-    "permerror",
-    "bestguesspass",
-    "policy",
-})
-_SUSP_CMD_RE = re.compile(
-    r"(?i)(?:-enc\b|-encodedcommand\b|frombase64string|invoke-expression|\biex\b|downloadstring|certutil[^\r\n]*-urlcache)"
-)
-_SUSP_SCRIPT_RE = re.compile(
-    r"(?i)(?:amsiutils|amsiinitfailed|net\.webclient|downloadfile|reflection\.assembly\]::load|virtualalloc"
-    r"|invoke-mimikatz|sekurlsa|minidumpwritedump|set-mppreference[^\r\n]*-disable|add-mppreference[^\r\n]*-exclusion)"
-)
-_OFFICE_RE = re.compile(r"(?i)(?:^|\\)(?:winword|excel|powerpnt|outlook|onenote|msaccess|mspub)\.exe$")
-_INTERPRETER_RE = re.compile(
-    r"(?i)(?:^|\\)(?:powershell|pwsh|cmd|wscript|cscript|mshta|rundll32|regsvr32|certutil|bitsadmin)\.exe$"
-)
-_STARTUP_RE = re.compile(r"(?i)\\start menu\\programs\\startup\\")
-_DROP_RE = re.compile(
-    r"(?i)\\(?:temp|downloads|users\\public)\\.*\.(?:exe|dll|scr|ps1|psm1|bat|cmd|vbs|vbe|js|jse|wsf|hta|lnk)$"
-)
+def _clip(text: str) -> str:
+    cap = LIMITS["listed_chars"]
+    return text if len(text) <= cap else f"{text[:cap]}...(len={len(text)})"
 
-_EXT_CATEGORY: dict[str, str] = {
+
+def _iso(moment: datetime) -> str:
+    return moment.astimezone(timezone.utc).isoformat(timespec="seconds")
+
+
+def _hash_file(path: Path) -> str:
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def _run_ps(script: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    if sys.platform != "win32":
+        raise GuardError("WINDOWS_REQUIRED", "this collector requires Windows PowerShell 5.1")
+    prelude = "$ErrorActionPreference = 'Stop'; [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+    seconds = LIMITS["powershell_timeout_seconds"]
+    try:
+        proc = subprocess.run(
+            [
+                "powershell.exe",
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                prelude + script,
+            ],
+            env={**os.environ, **{f"BLUEWARD_ARG_{key}": str(value) for key, value in arguments.items()}},
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=seconds,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise GuardError("TIMEOUT", f"PowerShell collector exceeded {seconds}s timeout") from exc
+    except OSError as exc:
+        raise GuardError("POWERSHELL_UNAVAILABLE", f"could not execute powershell.exe: {exc}") from exc
+    if proc.returncode != 0:
+        raise GuardError(
+            "POWERSHELL_ERROR", (proc.stderr or proc.stdout).strip()[:400] or f"exit code {proc.returncode}"
+        )
+    return json.loads(proc.stdout)
+
+
+# Evidence inventory
+
+_CATEGORIES = {
     ".eml": "email_eml",
     ".evtx": "windows_evtx",
     ".csv": "tabular_log",
@@ -123,213 +124,101 @@ _EXT_CATEGORY: dict[str, str] = {
 }
 
 
-def _as_list(value: Any) -> list[Any]:
-    if value is None:
-        return []
-    if isinstance(value, list):
-        return value
-    return [value]
-
-
-def _fit_page(items: list[Any]) -> list[Any]:
-    used = 0
-    for index, item in enumerate(items):
-        used += len(json.dumps(item))
-        if index and used > LIMITS["response_chars"]:
-            return items[:index]
-    return items
-
-
-def _next_offset(offset: int, returned: int, total: int) -> int | None:
-    end = offset + returned
-    return end if returned and end < total else None
-
-
-def _clip(text: str) -> str:
-    cap = LIMITS["listed_chars"]
-    return text if len(text) <= cap else f"{text[:cap]}...(len={len(text)})"
-
-
-def _run_ps(script: str, env_vars: dict[str, str] | None = None, timeout: int | None = None) -> Any:
-    if sys.platform != "win32":
-        raise GuardError("WINDOWS_REQUIRED", "this collector requires Windows PowerShell 5.1")
-    child_env = os.environ.copy()
-    if env_vars:
-        for key, val in env_vars.items():
-            child_env[f"BLUEWARD_ARG_{key}"] = str(val)
-    full_script = (
-        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
-        "$OutputEncoding = [System.Text.Encoding]::UTF8; "
-        "$ErrorActionPreference = 'Stop'; "
-        + script
-    )
-    t_sec = timeout if timeout is not None else LIMITS["powershell_timeout_seconds"]
-    try:
-        proc = subprocess.run(
-            [
-                "powershell.exe",
-                "-NoLogo",
-                "-NoProfile",
-                "-NonInteractive",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-Command",
-                full_script,
-            ],
-            env=child_env,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=t_sec,
-            check=False,
-        )
-    except subprocess.TimeoutExpired as exc:
-        raise GuardError("TIMEOUT", f"PowerShell collector exceeded {t_sec}s timeout") from exc
-    except OSError as exc:
-        raise GuardError("POWERSHELL_UNAVAILABLE", f"could not execute powershell.exe: {exc}") from exc
-
-    if proc.returncode != 0:
-        err = (proc.stderr or proc.stdout or "").strip()
-        raise GuardError("POWERSHELL_ERROR", err[:400] or f"powershell exited with code {proc.returncode}")
-
-    out = proc.stdout.strip()
-    if not out:
-        return None
-    try:
-        return json.loads(out)
-    except json.JSONDecodeError as exc:
-        raise GuardError("PARSE_ERROR", f"PowerShell output was not valid JSON: {exc}") from exc
-
-
-def _hash_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as stream:
-        while True:
-            chunk = stream.read(65_536)
-            if not chunk:
-                break
-            h.update(chunk)
-    return h.hexdigest()
-
-
-def catalog_evidence(
-    root: Path,
-    *,
-    subfolder: str = "",
-    limit: int = 50,
-    offset: int = 0,
-) -> tuple[dict[str, Any], str, list[str], dict[str, Any], dict[str, Any] | None]:
-    if not isinstance(limit, int) or limit < 1 or limit > 200:
-        raise GuardError("INVALID_ARGUMENT", "limit must be an integer between 1 and 200")
-    if not isinstance(offset, int) or offset < 0:
-        raise GuardError("INVALID_ARGUMENT", "offset must be a non-negative integer")
-
-    root = resolve_root(root)
-    target_dir = resolve_subdir(root, subfolder)
+def catalog_evidence(root: Path, *, limit: int, offset: int, subfolder: str = "") -> Result:
+    start = resolve_inside(root, subfolder) if subfolder else root
+    if not start.is_dir():
+        raise GuardError("INVALID_PATH", f"not a folder: {subfolder}")
     entries: list[dict[str, Any]] = []
-    counts: dict[str, int] = {}
     notes: list[str] = []
-    truncated = False
 
-    for dirpath, dirnames, filenames in os.walk(target_dir, followlinks=False):
-        current = Path(dirpath)
-        kept_dirs: list[str] = []
-        for d in sorted(dirnames):
-            dp = current / d
-            if dp.is_symlink() or d.lower() in {".git", ".venv", ".ssh", ".aws", ".gnupg"}:
-                notes.append(f"Skipped directory: {dp.relative_to(root).as_posix()}")
-                continue
-            kept_dirs.append(d)
-        dirnames[:] = kept_dirs
+    def _allowed(path: Path) -> bool:
+        if path.name.lower() in FORBIDDEN_NAMES | {".git", ".venv"} or Path(os.path.realpath(path)) != path:
+            notes.append(f"Skipped restricted or linked path: {path.relative_to(root).as_posix()}")
+            return False
+        return True
 
-        for fname in sorted(filenames):
-            fp = current / fname
-            rel = fp.relative_to(root).as_posix()
-            if fp.is_symlink() or fname.lower() in {".env", "id_rsa", "id_ed25519"}:
-                notes.append(f"Skipped restricted or symlink file: {rel}")
-                continue
-            if len(entries) >= LIMITS["catalog_files"]:
-                truncated = True
-                notes.append(f"Reached catalog file limit ({LIMITS['catalog_files']}); remaining files omitted.")
-                break
-            try:
-                st = fp.stat()
-            except OSError:
-                notes.append(f"Unreadable file skipped: {rel}")
-                continue
-            category = _EXT_CATEGORY.get(fp.suffix.lower(), "other")
-            counts[category] = counts.get(category, 0) + 1
-            file_hash: str | None = None
-            if st.st_size <= LIMITS["catalog_hash_bytes"]:
-                try:
-                    file_hash = _hash_file(fp)
-                except OSError:
-                    notes.append(f"Could not hash file: {rel}")
-            else:
-                notes.append(f"Skipped SHA-256 for oversize file (>100 MiB): {rel}")
-            modified_utc = datetime.fromtimestamp(st.st_mtime, tz=timezone.utc).isoformat(timespec="seconds")
-            entries.append({
+    def _files() -> Iterator[Path]:
+        for folder, dirnames, filenames in os.walk(start):
+            dirnames[:] = [name for name in sorted(dirnames) if _allowed(Path(folder, name))]
+            yield from (path for name in sorted(filenames) if _allowed(path := Path(folder, name)))
+
+    files = _files()
+    for path in islice(files, LIMITS["catalog_files"]):
+        rel = path.relative_to(root).as_posix()
+        try:
+            stat = path.stat()
+            sha256 = _hash_file(path) if stat.st_size <= LIMITS["catalog_hash_bytes"] else None
+        except OSError:
+            notes.append(f"Unreadable file skipped: {rel}")
+            continue
+        if sha256 is None:
+            notes.append(f"Skipped SHA-256 for file over 100 MiB: {rel}")
+        entries.append(
+            {
                 "path": rel,
-                "category": category,
-                "size_bytes": st.st_size,
-                "modified_utc": modified_utc,
-                "sha256": file_hash,
-            })
-        if truncated:
-            break
+                "category": _CATEGORIES.get(path.suffix.lower(), "other"),
+                "size_bytes": stat.st_size,
+                "modified_utc": _iso(datetime.fromtimestamp(stat.st_mtime, timezone.utc)),
+                "sha256": sha256,
+            }
+        )
+    truncated = next(files, None) is not None
 
-    page = _fit_page(entries[offset : offset + limit])
-    shown_notes = notes[: LIMITS["listed_items"]]
-    taint = scan_taint({"files": [e["path"] for e in page], "notes": shown_notes})
-    data = {
-        "total_files": len(entries),
-        "truncated": truncated,
-        "counts_by_category": counts,
-        "offset": offset,
-        "limit": limit,
-        "next_offset": _next_offset(offset, len(page), len(entries)),
-        "files": page,
-        "notes": shown_notes,
-    }
-    summary = f"Cataloged {len(entries)} file(s) under {subfolder or '.'} (returning {len(page)})."
-    limitations = [
-        "Symbolic links and restricted dotfiles (.env, .ssh, .git) are skipped during directory walks.",
-        f"Directory walk stops at {LIMITS['catalog_files']} files; SHA-256 hashing skips files over 100 MiB.",
-    ]
-    provenance = {
-        "source": target_dir.relative_to(root).as_posix() if target_dir != root else ".",
-        "sha256": None,
-        "parameters_sha256": digest({"subfolder": subfolder, "limit": limit, "offset": offset}),
-    }
-    return data, summary, limitations, provenance, taint
+    page, paging = _page(entries[offset:], offset, limit, len(entries))
+    notes = notes[: LIMITS["listed_items"]]
+    return Result(
+        summary=f"Cataloged {len(entries)} file(s) under {subfolder or '.'} (returning {len(page)}).",
+        data={
+            "total_files": len(entries),
+            "truncated": truncated,
+            "counts_by_category": dict(Counter(entry["category"] for entry in entries)),
+            **paging,
+            "files": page,
+            "notes": notes,
+        },
+        limitations=[
+            "Links and restricted names (.env, .ssh, .git) are skipped during directory walks.",
+            f"Directory walk stops at {LIMITS['catalog_files']} files; SHA-256 hashing skips files over 100 MiB.",
+        ],
+        source=start.relative_to(root).as_posix(),
+        taint=scan_taint({"files": [entry["path"] for entry in page], "notes": notes}),
+    )
 
 
-def _decode_header_value(raw: str | None) -> str:
-    if not raw:
-        return ""
+# Email
+
+_URL_RE = re.compile(r"https?://[^\s<>\"'`)\]]+", re.IGNORECASE)
+_IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+_RECEIVED_FROM_RE = re.compile(r"(?i)\bfrom\s+([^\s();]+)")
+_AUTH_MECH_RE = re.compile(r"\s*(spf|dkim|dmarc)(?:\s*/\s*\d+)?\s*=\s*([a-z0-9_-]+)", re.IGNORECASE)
+_AUTH_RESULTS = frozenset(
+    {"pass", "fail", "softfail", "neutral", "none", "temperror", "permerror", "bestguesspass", "policy"}
+)
+
+
+def _decode(data: bytes, charset: str | None) -> str:
     try:
-        parts = email.header.decode_header(raw)
+        return data.decode(charset or "utf-8", errors="replace")
+    except (LookupError, ValueError):
+        return data.decode("latin-1")
+
+
+def _header_text(raw: Any) -> str:
+    try:
+        chunks = email.header.decode_header(raw)
     except Exception:
-        return str(raw)
-    rendered: list[str] = []
-    for chunk, charset in parts:
-        if isinstance(chunk, bytes):
-            enc = (charset or "utf-8").strip()
-            try:
-                rendered.append(chunk.decode(enc, errors="replace"))
-            except LookupError:
-                rendered.append(chunk.decode("latin-1", errors="replace"))
-        else:
-            rendered.append(str(chunk))
-    return re.sub(r"\s+", " ", "".join(rendered)).strip()
+        chunks = [(str(raw), None)]
+    text = "".join(_decode(chunk, charset) if isinstance(chunk, bytes) else str(chunk) for chunk, charset in chunks)
+    return re.sub(r"\s+", " ", text).strip()
 
 
-def _extract_domain(header_val: str) -> str:
-    _, addr = email.utils.parseaddr(header_val)
-    if "@" not in addr:
-        return ""
-    return addr.rsplit("@", 1)[1].strip().lower().rstrip(">")
+def _header(msg: email.message.Message, name: str) -> str:
+    return _header_text(msg.get(name, ""))
+
+
+def _domain(address: str) -> str:
+    _, at, domain = email.utils.parseaddr(address)[1].rpartition("@")
+    return domain.strip().lower() if at else ""
 
 
 def _split_auth_header(raw: str) -> tuple[list[str], bool]:
@@ -356,323 +245,260 @@ def _split_auth_header(raw: str) -> tuple[list[str], bool]:
     return segments, quoted or depth > 0
 
 
-def _parse_auth_results(raw_headers: list[str], notes: list[str]) -> dict[str, Any]:
-    if not raw_headers:
-        return {"authserv_id": None, "spf": "None", "dkim": "None", "dmarc": "None"}
-
-    parsed_entries: list[tuple[str | None, list[str]]] = []
-    for hdr in raw_headers:
-        segments, malformed = _split_auth_header(re.sub(r"\s+", " ", str(hdr)))
+def _auth_results(msg: email.message.Message, notes: list[str]) -> dict[str, str | None]:
+    parsed: list[tuple[str | None, list[str]]] = []
+    for raw in msg.get_all("Authentication-Results", []):
+        segments, malformed = _split_auth_header(re.sub(r"\s+", " ", str(raw)))
         if malformed:
             notes.append("Authentication-Results header has an unclosed quote or comment; text after it was ignored.")
         if _AUTH_MECH_RE.match(segments[0]):
-            parsed_entries.append((None, segments))
+            parsed.append((None, segments))
         elif segments[0].strip():
-            parsed_entries.append((segments[0].split()[0].lower(), segments[1:]))
+            parsed.append((segments[0].split()[0].lower(), segments[1:]))
 
-    if not parsed_entries:
-        notes.append("Authentication-Results headers present but authserv-id could not be parsed.")
-        return {"authserv_id": None, "spf": "Unrecognized", "dkim": "Unrecognized", "dmarc": "Unrecognized"}
-
-    top_id = parsed_entries[0][0]
-    if top_id is None:
+    server = parsed[0][0] if parsed else None
+    if parsed and server is None:
         notes.append("Topmost Authentication-Results header has no server ID, as Microsoft 365 writes it.")
-    other_ids = sorted({aid or "(no server ID)" for aid, _ in parsed_entries[1:] if aid != top_id})
-    if other_ids:
-        notes.append(f"Ignored lower Authentication-Results headers from other server IDs: {', '.join(other_ids)}")
+    others = sorted({name or "(no server ID)" for name, _ in parsed if name != server})
+    if others:
+        notes.append(f"Ignored lower Authentication-Results headers from other server IDs: {', '.join(others)}")
 
-    seen: dict[str, list[str]] = {"spf": [], "dkim": [], "dmarc": []}
-    for aid, segments in parsed_entries:
-        if aid != top_id:
-            continue
-        for segment in segments:
-            m = _AUTH_MECH_RE.match(segment)
-            if m:
-                seen[m.group(1).lower()].append(m.group(2).lower())
-
-    result: dict[str, Any] = {"authserv_id": top_id}
-    for mech in ("spf", "dkim", "dmarc"):
-        vals = seen[mech]
-        if not vals:
-            result[mech] = "None"
-        else:
-            normalized = [v if v in _VALID_AUTH_RESULTS else "Unrecognized" for v in vals]
-            unique = set(normalized)
-            if len(unique) > 1:
-                result[mech] = "Conflicting"
-            else:
-                result[mech] = normalized[0]
-    return result
+    seen: dict[str, set[str]] = {"spf": set(), "dkim": set(), "dmarc": set()}
+    for name, segments in parsed:
+        for m in filter(None, map(_AUTH_MECH_RE.match, segments if name == server else [])):
+            value = m.group(2).lower()
+            seen[m.group(1).lower()].add(value if value in _AUTH_RESULTS else "Unrecognized")
+    verdicts = {mech: "Conflicting" if len(found) > 1 else next(iter(found), "None") for mech, found in seen.items()}
+    return {"authserv_id": server, **verdicts}
 
 
-def _parse_oldest_received(received_headers: list[str]) -> dict[str, Any] | None:
-    if not received_headers:
-        return None
-    oldest = _decode_header_value(received_headers[-1])
-    host_m = _RECEIVED_FROM_RE.search(oldest)
-    ips = list(dict.fromkeys(_IPV4_RE.findall(oldest)))
-    return {
-        "raw": oldest[:400],
-        "from_host": host_m.group(1) if host_m else None,
-        "ipv4_candidates": ips,
-    }
-
-
-def _extract_urls(text: str) -> list[str]:
-    urls: list[str] = []
-    for m in _URL_RE.finditer(text):
-        u = m.group(0).rstrip(".,;)>'\"\\")
-        if u:
-            urls.append(u)
-    return urls
-
-
-def inspect_eml(
-    root: Path,
-    *,
-    path: str,
-    max_body_chars: int = 3000,
-) -> tuple[dict[str, Any], str, list[str], dict[str, Any], dict[str, Any] | None]:
-    if not isinstance(max_body_chars, int) or max_body_chars < 256 or max_body_chars > 10_000:
-        raise GuardError("INVALID_ARGUMENT", "max_body_chars must be an integer between 256 and 10000")
-
-    root = resolve_root(root)
+def inspect_eml(root: Path, *, path: str, max_body_chars: int) -> Result:
     target = resolve_evidence(root, path, max_bytes=LIMITS["eml_bytes"])
-    raw_bytes = target.read_bytes()
-    file_sha = sha256_bytes(raw_bytes)
-    msg = email.parser.BytesParser(policy=email.policy.compat32).parsebytes(raw_bytes)
-
+    raw = target.read_bytes()
     notes: list[str] = []
-    headers = {
-        "from": _decode_header_value(msg.get("From")),
-        "to": _decode_header_value(msg.get("To")),
-        "cc": _decode_header_value(msg.get("Cc")),
-        "reply_to": _decode_header_value(msg.get("Reply-To")),
-        "return_path": _decode_header_value(msg.get("Return-Path")),
-        "subject": _decode_header_value(msg.get("Subject")),
-        "message_id": _decode_header_value(msg.get("Message-ID")),
-        "date_raw": _decode_header_value(msg.get("Date")),
-        "date_utc": None,
-    }
+    try:
+        msg = email.message_from_bytes(raw, policy=email.policy.compat32)
+        parts = list(islice(msg.walk(), LIMITS["eml_mime_parts"] + 1))
+    except RecursionError as exc:
+        raise GuardError("LIMIT_EXCEEDED", "MIME nesting is too deep") from exc
+    if len(parts) > LIMITS["eml_mime_parts"]:
+        parts.pop()
+        notes.append(f"Stopped at {len(parts)} MIME parts.")
+
+    names = ("From", "To", "Cc", "Reply-To", "Return-Path", "Subject", "Message-ID")
+    headers: dict[str, str | None] = {name.lower().replace("-", "_"): _header(msg, name) for name in names}
+    headers["date_raw"], headers["date_utc"] = _header(msg, "Date"), None
     if headers["date_raw"]:
         try:
-            dt = email.utils.parsedate_to_datetime(headers["date_raw"])
-            if dt.tzinfo is None:
-                dt = dt.replace(tzinfo=timezone.utc)
-            headers["date_utc"] = dt.astimezone(timezone.utc).isoformat(timespec="seconds")
-        except Exception:
+            sent = email.utils.parsedate_to_datetime(headers["date_raw"])
+            headers["date_utc"] = _iso(sent if sent.tzinfo else sent.replace(tzinfo=timezone.utc))
+        except (ValueError, OverflowError):
             notes.append("Could not parse Date header into UTC timestamp.")
 
-    auth_results = _parse_auth_results(msg.get_all("Authentication-Results", []), notes)
-    oldest_received = _parse_oldest_received(msg.get_all("Received", []))
-
-    from_domain = _extract_domain(headers["from"])
-    reply_domain = _extract_domain(headers["reply_to"])
-    return_domain = _extract_domain(headers["return_path"])
-    sender_evidence = {
-        "from_domain": from_domain or None,
-        "reply_to_domain": reply_domain or None,
-        "return_path_domain": return_domain or None,
-        "reply_to_mismatch": bool(from_domain and reply_domain and from_domain != reply_domain),
-        "return_path_mismatch": bool(from_domain and return_domain and from_domain != return_domain),
-        "oldest_received": oldest_received,
-    }
-
-    urls: list[str] = []
-    seen_urls: set[str] = set()
-    attachments: list[dict[str, Any]] = []
-    embedded_messages: list[dict[str, Any]] = []
-    raw_text_segments: list[str] = []
-    plain_previews: list[str] = []
-    part_count = 0
-    limit_hit = False
-
-    def _walk_part(part: email.message.Message, depth: int) -> None:
-        nonlocal part_count, limit_hit
-        if limit_hit:
-            return
-        part_count += 1
-        if depth > LIMITS["eml_mime_depth"] or part_count > LIMITS["eml_mime_parts"]:
-            limit_hit = True
-            notes.append(
-                f"Stopped MIME traversal at safety limit (depth={LIMITS['eml_mime_depth']}, parts={LIMITS['eml_mime_parts']})."
-            )
-            return
-
-        ctype = (part.get_content_type() or "application/octet-stream").lower()
-        disposition = (part.get_content_disposition() or "").lower()
-        raw_filename = part.get_filename()
-        filename = _decode_header_value(raw_filename) if raw_filename else None
-
-        if ctype == "message/rfc822":
-            payload = part.get_payload()
-            children = payload if isinstance(payload, list) else ([payload] if isinstance(payload, email.message.Message) else [])
-            for child in children:
-                if isinstance(child, email.message.Message):
-                    child_auth = _parse_auth_results(child.get_all("Authentication-Results", []), notes)
-                    embedded_messages.append({
-                        "subject": _decode_header_value(child.get("Subject")),
-                        "from": _decode_header_value(child.get("From")),
-                        "authentication_results": child_auth,
-                    })
-                    _walk_part(child, depth + 1)
-            return
-
-        if part.is_multipart():
-            for sub in part.get_payload() or []:
-                if isinstance(sub, email.message.Message):
-                    _walk_part(sub, depth + 1)
-            return
-
-        try:
-            decoded_bytes = part.get_payload(decode=True)
-        except Exception:
-            notes.append(f"Decode failed for MIME part {ctype}")
-            decoded_bytes = None
-
-        if decoded_bytes is None:
-            raw_p = part.get_payload()
-            decoded_bytes = raw_p.encode("latin-1", errors="replace") if isinstance(raw_p, str) else b""
-
-        is_attachment = disposition == "attachment" or (filename is not None and ctype not in {"text/plain", "text/html"})
-        if is_attachment:
-            attachments.append({
-                "filename": filename or "(unnamed)",
-                "content_type": ctype,
-                "size_bytes": len(decoded_bytes),
-                "sha256": sha256_bytes(decoded_bytes),
-            })
-
-        if ctype in {"text/plain", "text/html", "image/svg+xml"}:
-            charset = part.get_content_charset() or "utf-8"
-            try:
-                text = decoded_bytes.decode(charset, errors="replace")
-            except LookupError:
-                text = decoded_bytes.decode("latin-1", errors="replace")
-            raw_text_segments.append(text[:100_000])
-            for u in _extract_urls(text):
-                if u not in seen_urls:
-                    seen_urls.add(u)
-                    urls.append(u)
-            if ctype == "text/plain" and not is_attachment:
-                plain_previews.append(text)
-
-    _walk_part(msg, 0)
-
-    joined_preview = "\n".join(plain_previews).strip()
-    if not joined_preview and raw_text_segments:
-        joined_preview = raw_text_segments[0].strip()
-    body_truncated = len(joined_preview) > max_body_chars
-    body_preview = joined_preview[:max_body_chars]
-
-    taint_input = {
-        "headers": headers,
-        "urls": urls,
-        "attachments": [a["filename"] for a in attachments],
-        "embedded_messages": embedded_messages,
-        "oldest_received": oldest_received,
-        "analysis_notes": notes,
-        "text_parts": raw_text_segments,
-    }
-    taint = scan_taint(taint_input)
-    cap = LIMITS["listed_items"]
-
-    data = {
-        "headers": {k: _clip(v) if v else v for k, v in headers.items()},
-        "authentication_results": auth_results,
-        "sender_evidence": sender_evidence,
-        "url_count": len(urls),
-        "urls": [_clip(u) for u in urls[:cap]],
-        "attachment_count": len(attachments),
-        "attachments": [{**a, "filename": _clip(a["filename"])} for a in attachments[:cap]],
-        "embedded_message_count": len(embedded_messages),
-        "embedded_messages": [
-            {**e, "subject": _clip(e["subject"]), "from": _clip(e["from"])} for e in embedded_messages[:cap]
-        ],
-        "body_preview": body_preview,
-        "body_truncated": body_truncated,
-        "mime_parts_inspected": part_count,
-        "analysis_notes": [_clip(n) for n in notes[:cap]],
-    }
-    rel_path = target.relative_to(root).as_posix()
-    summary = (
-        f"Parsed {rel_path}: {len(urls)} URL(s), {len(attachments)} attachment(s), "
-        f"auth(spf={auth_results['spf']}, dkim={auth_results['dkim']}, dmarc={auth_results['dmarc']}), "
-        f"taint_flagged={taint['flagged']}."
+    auth = _auth_results(msg, notes)
+    domains = {field: _domain(headers[field] or "") for field in ("from", "reply_to", "return_path")}
+    received = _header_text(msg.get_all("Received", [""])[-1])
+    relay = _RECEIVED_FROM_RE.search(received)
+    oldest_received = (
+        {
+            "raw": received[:400],
+            "from_host": relay.group(1) if relay else None,
+            "ipv4_candidates": list(dict.fromkeys(_IPV4_RE.findall(received))),
+        }
+        if received
+        else None
     )
-    limitations = [
-        "SPF, DKIM and DMARC values are read from the topmost Authentication-Results server ID and not verified against DNS.",
-        "The oldest Received header is investigative evidence and can be forged by upstream relays.",
-        "Attachment SHA-256 hashes identify decoded bytes; they do not classify a file as safe or malicious.",
-        f"Lists return the first {cap} items next to their total count; taint scanning covers all of them.",
-        "URL extraction is lexical; HTML is never rendered and no network requests are made.",
-    ]
-    provenance = {
-        "source": rel_path,
-        "sha256": file_sha,
-        "parameters_sha256": digest({"path": rel_path, "max_body_chars": max_body_chars}),
-    }
-    return data, summary, limitations, provenance, taint
+
+    attachments: list[dict[str, Any]] = []
+    embedded: list[dict[str, Any]] = []
+    texts: list[str] = []
+    previews: list[str] = []
+    for part in parts:
+        ctype = part.get_content_type()
+        if part.is_multipart():
+            if ctype == "message/rfc822":
+                embedded += [
+                    {
+                        "subject": _header(m, "Subject"),
+                        "from": _header(m, "From"),
+                        "authentication_results": _auth_results(m, notes),
+                    }
+                    for m in part.get_payload()
+                ]
+            continue
+        content = part.get_payload(decode=True) or b""
+        filename = part.get_filename()
+        attached = part.get_content_disposition() == "attachment" or (
+            filename and ctype not in ("text/plain", "text/html")
+        )
+        if attached:
+            attachments.append(
+                {
+                    "filename": _header_text(filename or "(unnamed)"),
+                    "content_type": ctype,
+                    "size_bytes": len(content),
+                    "sha256": hashlib.sha256(content).hexdigest(),
+                }
+            )
+        if ctype in ("text/plain", "text/html", "image/svg+xml"):
+            texts.append(_decode(content, part.get_content_charset()))
+            if ctype == "text/plain" and not attached:
+                previews.append(texts[-1])
+
+    urls = list(dict.fromkeys(u for text in texts for m in _URL_RE.findall(text) if (u := m.rstrip(".,;)>'\"\\"))))
+    body = "\n".join(previews).strip() or "".join(texts[:1]).strip()
+    taint = scan_taint(
+        {
+            "headers": headers,
+            "urls": urls,
+            "attachments": [a["filename"] for a in attachments],
+            "embedded_messages": embedded,
+            "oldest_received": oldest_received,
+            "analysis_notes": notes,
+            "text_parts": [text[:100_000] for text in texts],
+        }
+    )
+    cap = LIMITS["listed_items"]
+    rel = target.relative_to(root).as_posix()
+    return Result(
+        summary=(
+            f"Parsed {rel}: {len(urls)} URL(s), {len(attachments)} attachment(s), "
+            f"auth(spf={auth['spf']}, dkim={auth['dkim']}, dmarc={auth['dmarc']}), taint_flagged={taint['flagged']}."
+        ),
+        data={
+            "headers": {name: _clip(value) if value else value for name, value in headers.items()},
+            "authentication_results": auth,
+            "sender_evidence": {
+                **{f"{field}_domain": domain or None for field, domain in domains.items()},
+                "reply_to_mismatch": bool(domains["from"] and domains["reply_to"])
+                and domains["from"] != domains["reply_to"],
+                "return_path_mismatch": bool(domains["from"] and domains["return_path"])
+                and domains["from"] != domains["return_path"],
+                "oldest_received": oldest_received,
+            },
+            "url_count": len(urls),
+            "urls": [_clip(url) for url in urls[:cap]],
+            "attachment_count": len(attachments),
+            "attachments": [{**a, "filename": _clip(a["filename"])} for a in attachments[:cap]],
+            "embedded_message_count": len(embedded),
+            "embedded_messages": [
+                {**e, "subject": _clip(e["subject"]), "from": _clip(e["from"])} for e in embedded[:cap]
+            ],
+            "body_preview": body[:max_body_chars],
+            "body_truncated": len(body) > max_body_chars,
+            "mime_parts_inspected": len(parts),
+            "analysis_notes": [_clip(note) for note in notes[:cap]],
+        },
+        limitations=[
+            "SPF, DKIM and DMARC values are read from the topmost Authentication-Results server ID and not verified against DNS.",
+            "The oldest Received header is investigative evidence and can be forged by upstream relays.",
+            "Attachment SHA-256 hashes identify decoded bytes; they do not classify a file as safe or malicious.",
+            f"Lists return the first {cap} items next to their total count; taint scanning covers all of them.",
+            "URL extraction is lexical; HTML is never rendered and no network requests are made.",
+        ],
+        source=rel,
+        sha256=hashlib.sha256(raw).hexdigest(),
+        taint=taint,
+    )
 
 
-def detect_evtx_leads(event: dict[str, Any]) -> list[str]:
-    leads: list[str] = []
-    eid = event.get("event_id")
-    edata = event.get("event_data") if isinstance(event.get("event_data"), dict) else {}
-    edata_lower = {str(k).lower(): str(v) for k, v in edata.items()}
-    provider = str(event.get("provider", "")).lower()
+# Windows event logs
+
+SYSMON_EVENT_IDS = (1, 3, 11, 22)
+DEFAULT_EVENT_IDS = (
+    *SYSMON_EVENT_IDS,
+    1102,
+    4104,
+    4624,
+    4625,
+    4648,
+    4672,
+    4688,
+    4698,
+    4720,
+    4728,
+    4732,
+    4768,
+    4769,
+    4776,
+    7045,
+)
+_LEAD_BY_ID = {
+    1102: "audit_log_cleared",
+    4625: "failed_logon",
+    4648: "explicit_credentials_logon",
+    4672: "special_privileges_assigned",
+    4698: "persistence_created",
+    4720: "account_or_privileged_group_change",
+    4728: "account_or_privileged_group_change",
+    4732: "account_or_privileged_group_change",
+    7045: "persistence_created",
+}
+_SUSP_CMD_RE = re.compile(
+    r"(?i)(?:-enc\b|-encodedcommand\b|frombase64string|invoke-expression|\biex\b|downloadstring|certutil[^\r\n]*-urlcache)"
+)
+_SUSP_SCRIPT_RE = re.compile(
+    r"(?i)(?:amsiutils|amsiinitfailed|net\.webclient|downloadfile|reflection\.assembly\]::load|virtualalloc"
+    r"|invoke-mimikatz|sekurlsa|minidumpwritedump|set-mppreference[^\r\n]*-disable|add-mppreference[^\r\n]*-exclusion)"
+)
+_OFFICE_RE = re.compile(r"(?i)(?:^|\\)(?:winword|excel|powerpnt|outlook|onenote|msaccess|mspub)\.exe$")
+_INTERPRETER_RE = re.compile(
+    r"(?i)(?:^|\\)(?:powershell|pwsh|cmd|wscript|cscript|mshta|rundll32|regsvr32|certutil|bitsadmin)\.exe$"
+)
+_STARTUP_RE = re.compile(r"(?i)\\start menu\\programs\\startup\\")
+_DROP_RE = re.compile(
+    r"(?i)\\(?:temp|downloads|users\\public)\\.*\.(?:exe|dll|scr|ps1|psm1|bat|cmd|vbs|vbe|js|jse|wsf|hta|lnk)$"
+)
+
+
+def detect_leads(event: dict[str, Any]) -> list[str]:
+    event_id = event["event_id"]
+    provider = event["provider"].lower()
+    fields = {name.lower(): value for name, value in event["event_data"].items()}
+
+    def field(name: str) -> str:
+        return fields.get(name, "")
 
     if "sysmon" in provider:
-        image = edata_lower.get("image", "")
-        interpreter = bool(_INTERPRETER_RE.search(image))
-        if eid == 1:
-            if _SUSP_CMD_RE.search(edata_lower.get("commandline", "")):
-                leads.append("suspicious_commandline")
-            if interpreter and _OFFICE_RE.search(edata_lower.get("parentimage", "")):
-                leads.append("office_spawned_interpreter")
-        elif eid == 3 and interpreter and classify_ip_scope(edata_lower.get("destinationip", "")) == "Public":
-            leads.append("interpreter_public_connection")
-        elif eid == 11:
-            target = edata_lower.get("targetfilename", "")
-            if _STARTUP_RE.search(target):
-                leads.append("startup_folder_file")
-            elif _DROP_RE.search(target):
-                leads.append("executable_dropped")
-        elif eid == 22 and interpreter:
-            leads.append("interpreter_dns_query")
-        return leads
+        interpreter = bool(_INTERPRETER_RE.search(field("image")))
+        startup = bool(_STARTUP_RE.search(field("targetfilename")))
+        checks = {
+            1: {
+                "suspicious_commandline": _SUSP_CMD_RE.search(field("commandline")),
+                "office_spawned_interpreter": interpreter and _OFFICE_RE.search(field("parentimage")),
+            },
+            3: {"interpreter_public_connection": interpreter and classify_ip_scope(field("destinationip")) == "Public"},
+            11: {
+                "startup_folder_file": startup,
+                "executable_dropped": not startup and _DROP_RE.search(field("targetfilename")),
+            },
+            22: {"interpreter_dns_query": interpreter},
+        }.get(event_id, {})
+        return [lead for lead, hit in checks.items() if hit]
 
-    if eid == 4104 and "powershell" in provider:
-        script = edata_lower.get("scriptblocktext", "")
-        if _SUSP_CMD_RE.search(script) or _SUSP_SCRIPT_RE.search(script):
-            leads.append("suspicious_scriptblock")
-    elif eid == 4768:
-        user = edata_lower.get("targetusername", "")
-        granted = edata_lower.get("status", "").lower() in {"0x0", "0"}
-        if granted and edata_lower.get("preauthtype", "") == "0" and not user.endswith("$"):
-            leads.append("asrep_roasting_no_preauth")
-    elif eid == 4769:
-        enc = edata_lower.get("ticketencryptiontype", "").lower()
-        svc = edata_lower.get("servicename", "")
-        if enc in {"0x17", "0x18", "23", "24"} and svc and not svc.endswith("$") and svc.lower() != "krbtgt":
-            leads.append("kerberoasting_rc4_ticket")
-    elif eid == 4625:
-        leads.append("failed_logon")
-    elif eid == 4648:
-        leads.append("explicit_credentials_logon")
-    elif eid == 4672:
-        leads.append("special_privileges_assigned")
-    elif eid == 4688:
-        cmdline = edata_lower.get("commandline", "") or str(event.get("message", ""))
-        if _SUSP_CMD_RE.search(cmdline):
-            leads.append("suspicious_commandline")
-    elif eid in {4720, 4728, 4732}:
-        leads.append("account_or_privileged_group_change")
-    elif eid in {7045, 4698}:
-        leads.append("persistence_created")
-    elif eid == 1102:
-        leads.append("audit_log_cleared")
-    return leads
+    service = field("servicename").lower()
+    script = field("scriptblocktext")
+    checks = {
+        4104: (
+            "suspicious_scriptblock",
+            "powershell" in provider and (_SUSP_CMD_RE.search(script) or _SUSP_SCRIPT_RE.search(script)),
+        ),
+        4688: ("suspicious_commandline", _SUSP_CMD_RE.search(field("commandline"))),
+        4768: (
+            "asrep_roasting_no_preauth",
+            field("status") in ("0x0", "0")
+            and field("preauthtype") == "0"
+            and not field("targetusername").endswith("$"),
+        ),
+        4769: (
+            "kerberoasting_rc4_ticket",
+            field("ticketencryptiontype").lower() in ("0x17", "0x18")
+            and service not in ("", "krbtgt")
+            and not service.endswith("$"),
+        ),
+    }
+    lead, hit = checks.get(event_id, (_LEAD_BY_ID.get(event_id), True))
+    return [lead] if lead and hit else []
 
 
 _EVTX_PS_SCRIPT = r"""
@@ -751,155 +577,108 @@ def inspect_evtx(
     root: Path,
     *,
     path: str,
+    all_events: bool,
+    limit: int,
+    offset: int,
     event_ids: list[int] | None = None,
     identity: str = "",
-    all_events: bool = False,
-    limit: int = 50,
-    offset: int = 0,
-) -> tuple[dict[str, Any], str, list[str], dict[str, Any], dict[str, Any] | None]:
-    if not isinstance(limit, int) or limit < 1 or limit > LIMITS["evtx_events_returned"]:
-        raise GuardError("INVALID_ARGUMENT", f"limit must be between 1 and {LIMITS['evtx_events_returned']}")
-    if not isinstance(offset, int) or offset < 0:
-        raise GuardError("INVALID_ARGUMENT", "offset must be a non-negative integer")
-    if not isinstance(identity, str):
-        raise GuardError("INVALID_ARGUMENT", "identity must be a string")
-
-    ids_to_use: list[int] = []
-    if event_ids is not None:
-        if not isinstance(event_ids, list) or len(event_ids) > LIMITS["evtx_event_ids"]:
-            raise GuardError("INVALID_ARGUMENT", f"event_ids must be a list of at most {LIMITS['evtx_event_ids']} integers")
-        for item in event_ids:
-            if type(item) is not int or item < 1 or item > 65535:
-                raise GuardError("INVALID_ARGUMENT", f"invalid event ID: {item!r}")
-            ids_to_use.append(item)
-    elif not all_events:
-        ids_to_use = list(DEFAULT_EVTX_IDS)
-
-    root = resolve_root(root)
+) -> Result:
     target = resolve_evidence(root, path, max_bytes=LIMITS["evtx_bytes"])
     if target.suffix.lower() != ".evtx":
         raise GuardError("INVALID_PATH", "inspect_evtx requires a .evtx file")
-    file_sha = _hash_file(target)
-
-    raw_result = _run_ps(
+    identity = identity.strip()
+    defaults = not all_events and not event_ids
+    ids = [] if all_events else event_ids or DEFAULT_EVENT_IDS
+    found = _run_ps(
         _EVTX_PS_SCRIPT,
         {
-            "PATH": str(target),
-            "IDS": ",".join(str(i) for i in ids_to_use),
-            "SYSMON_IDS": ",".join(str(i) for i in SYSMON_EVTX_IDS) if event_ids is None and not all_events else "",
-            "SCAN_SECONDS": str(LIMITS["evtx_scan_seconds"]),
-            "IDENTITY": identity.strip(),
-            "LIMIT": str(limit),
-            "OFFSET": str(offset),
+            "PATH": target,
+            "IDS": ",".join(map(str, ids)),
+            "SYSMON_IDS": ",".join(map(str, SYSMON_EVENT_IDS)) if defaults else "",
+            "SCAN_SECONDS": LIMITS["evtx_scan_seconds"],
+            "IDENTITY": identity,
+            "LIMIT": limit,
+            "OFFSET": offset,
         },
     )
-    if not isinstance(raw_result, dict):
-        raw_result = {"total_matched": 0, "events": []}
 
-    events = _as_list(raw_result.get("events"))
-    for ev in events:
-        if isinstance(ev, dict):
-            ev["leads"] = detect_evtx_leads(ev)
+    events, total = found["events"], found["total_matched"]
     taint = scan_taint(events)
-    for ev in events:
-        if isinstance(ev, dict) and isinstance(ev.get("event_data"), dict):
-            ev["event_data"] = {_clip(str(k)): _clip(str(v)) for k, v in ev["event_data"].items()}
-    events = _fit_page(events)
-    lead_counts: dict[str, int] = {}
-    for ev in events:
-        for lead in ev.get("leads", []) if isinstance(ev, dict) else []:
-            lead_counts[lead] = lead_counts.get(lead, 0) + 1
-    rel_path = target.relative_to(root).as_posix()
-    total = int(raw_result.get("total_matched", len(events)))
-    data = {
-        "total_matched": total,
-        "scan_partial": bool(raw_result.get("partial")),
-        "offset": offset,
-        "limit": limit,
-        "next_offset": _next_offset(offset, len(events), total),
-        "event_ids_filter": None if all_events else ids_to_use,
-        "identity_filter": identity.strip() or None,
-        "lead_counts": lead_counts,
-        "events": events,
-    }
-    summary = f"Read {rel_path}: {total} matching event(s) (returning {len(events)}), leads={sum(lead_counts.values())}."
-    limitations = [
-        "Reads exported offline .evtx files with the Windows event log reader without modifying the file.",
-        "Detected leads (for example RC4 0x17 Kerberos tickets or encoded command lines) are triage hints, not verdicts.",
-        f"Scanning stops after {LIMITS['evtx_scan_seconds']} seconds; when scan_partial is true, older events were not read.",
-        "Identity matching reads EventData and UserData values, not the rendered message.",
-        "Event messages are truncated to 800 characters and EventData values to 500; leads and taint use the full EventData.",
-        "Sysmon and PowerShell 4104 leads need that logging enabled on the source host.",
-    ]
-    provenance = {
-        "source": rel_path,
-        "sha256": file_sha,
-        "parameters_sha256": digest({
-            "path": rel_path,
-            "event_ids": ids_to_use if not all_events else None,
-            "all_events": all_events,
-            "identity": identity.strip(),
-            "limit": limit,
-            "offset": offset,
-        }),
-    }
-    return data, summary, limitations, provenance, taint
+    for event in events:
+        event["leads"] = detect_leads(event)
+        event["event_data"] = {_clip(name): _clip(value) for name, value in event["event_data"].items()}
+    events, paging = _page(events, offset, limit, total)
+    leads = Counter(lead for event in events for lead in event["leads"])
+    rel = target.relative_to(root).as_posix()
+    return Result(
+        summary=f"Read {rel}: {total} matching event(s) (returning {len(events)}), leads={leads.total()}.",
+        data={
+            "total_matched": total,
+            "scan_partial": found["partial"],
+            **paging,
+            "event_ids_filter": list(ids) or None,
+            "identity_filter": identity or None,
+            "lead_counts": dict(leads),
+            "events": events,
+        },
+        limitations=[
+            "Detected leads (for example RC4 0x17 Kerberos tickets or encoded command lines) are triage hints, not verdicts.",
+            f"Scanning stops after {LIMITS['evtx_scan_seconds']} seconds; when scan_partial is true, older events were not read.",
+            "Identity matching reads EventData and UserData values, not the rendered message.",
+            "Event messages are truncated to 800 characters and EventData values to 500; leads and taint use the full EventData.",
+            "Sysmon and PowerShell 4104 leads need that logging enabled on the source host.",
+        ],
+        source=rel,
+        sha256=_hash_file(target),
+        taint=taint,
+    )
 
 
-_TS_KEY_HINTS = ("timestamp", "time_utc", "timecreated", "datetime", "utc", "@timestamp", "time", "date", "fecha")
-_TS_KEYS_EXACT = frozenset({"ts", "epoch"})
-_TS_FORMATS = (
-    "%Y-%m-%d %H:%M:%S",
-    "%Y-%m-%d %H:%M:%S.%f",
-    "%Y/%m/%d %H:%M:%S",
-)
+# Timeline
+
+_TIME_KEYS = ("timestamp", "time_utc", "timecreated", "datetime", "utc", "time", "date", "fecha")
 _SLASH_DATE_RE = re.compile(r"(?<![\d/])(\d{1,2})/(\d{1,2})/\d{4}(?!\d)")
 _CLOCK_FORMATS = ("%H:%M:%S", "%H:%M:%S.%f", "%H:%M", "%I:%M:%S %p", "%I:%M %p")
 _EPOCH_RE = re.compile(r"\d{10}(?:\.\d+)?|\d{13}")
 
 
-def _parse_epoch(value: float) -> tuple[float, str] | None:
-    seconds = value / 1000.0 if value > 100_000_000_000 else value
-    if not 946_684_800 <= seconds <= 4_102_444_800:
-        return None
-    dt = datetime.fromtimestamp(seconds, tz=timezone.utc)
-    return dt.timestamp(), dt.isoformat(timespec="seconds")
-
-
-def _parse_timestamp_utc(raw: Any, *, day_first: bool = False, epoch: bool = True) -> tuple[float, str] | None:
-    if raw is None or isinstance(raw, bool):
-        return None
-    if isinstance(raw, (int, float)):
-        return _parse_epoch(raw) if epoch else None
-    text = re.sub(r"\s+", " ", str(raw)).strip()
-    if not text or len(text) > 64:
-        return None
+def _parse_time(raw: str, *, day_first: bool, epoch: bool) -> datetime | None:
+    text = re.sub(r"\s+", " ", raw[:80]).strip()
     if _EPOCH_RE.fullmatch(text):
-        return _parse_epoch(float(text)) if epoch else None
-    try:
-        iso_text = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text
-        dt = datetime.fromisoformat(iso_text)
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
-        dt_utc = dt.astimezone(timezone.utc)
-        return dt_utc.timestamp(), dt_utc.isoformat(timespec="seconds")
-    except (ValueError, OverflowError):
-        pass
-    formats = _TS_FORMATS
+        seconds = float(text) / (1000 if len(text) == 13 and "." not in text else 1)
+        return (
+            datetime.fromtimestamp(seconds, timezone.utc) if epoch and 946_684_800 <= seconds <= 4_102_444_800 else None
+        )
     if _SLASH_DATE_RE.match(text):
         text = re.sub(r"(?i)\s*([ap])\.?\s?m\.?$", r" \1m", text).replace(",", "")
-        date_format = "%d/%m/%Y" if day_first else "%m/%d/%Y"
-        formats = tuple(f"{date_format} {clock}" for clock in _CLOCK_FORMATS)
-    for fmt in formats:
-        try:
-            dt = datetime.strptime(text, fmt).replace(tzinfo=timezone.utc)
-            return dt.timestamp(), dt.isoformat(timespec="seconds")
-        except ValueError:
-            continue
-    return None
+        for clock in _CLOCK_FORMATS:
+            try:
+                return datetime.strptime(text, f"{'%d/%m' if day_first else '%m/%d'}/%Y {clock}").replace(
+                    tzinfo=timezone.utc
+                )
+            except ValueError:
+                continue
+        return None
+    try:
+        moment = datetime.fromisoformat(re.sub(r"^(\d{4})/(\d\d)/", r"\1-\2-", text))
+        return moment.astimezone(timezone.utc) if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
+    except (ValueError, OverflowError):
+        return None
 
 
-def _read_log_text(path: Path, rel: str, notes: list[str]) -> str:
+def _row_time(row: dict[str, str], day_first: bool) -> datetime | None:
+    hinted = [
+        value
+        for hint in _TIME_KEYS
+        for key, value in row.items()
+        if hint in key.lower() or key.lower() in ("ts", "epoch")
+    ]
+    parsed = (_parse_time(value, day_first=day_first, epoch=True) for value in hinted)
+    fallback = (_parse_time(value, day_first=day_first, epoch=False) for value in row.values())
+    return next(filter(None, parsed), None) or next(filter(None, fallback), None)
+
+
+def _read_log(path: Path, rel: str, notes: list[str]) -> str:
     raw = path.read_bytes()
     if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
         return raw.decode("utf-16", errors="replace")
@@ -916,7 +695,7 @@ def _read_log_text(path: Path, rel: str, notes: list[str]) -> str:
 
 
 def _uses_day_first(text: str, rel: str, notes: list[str]) -> bool:
-    pairs = {(int(m.group(1)), int(m.group(2))) for m in _SLASH_DATE_RE.finditer(text)}
+    pairs = {(int(first), int(second)) for first, second in _SLASH_DATE_RE.findall(text)}
     day_first = any(first > 12 for first, _ in pairs)
     month_first = any(second > 12 for _, second in pairs)
     if pairs and day_first == month_first:
@@ -924,172 +703,111 @@ def _uses_day_first(text: str, rel: str, notes: list[str]) -> bool:
     return day_first and not month_first
 
 
-def _detect_delimiter(sample: str) -> str:
-    first_line = sample.splitlines()[0] if sample.splitlines() else sample
-    counts = {d: first_line.count(d) for d in (",", "\t", ";", "|")}
-    best = max(counts, key=lambda k: counts[k])
-    return best if counts[best] > 0 else ","
-
-
-def _find_row_timestamp(row: dict[str, Any], day_first: bool) -> tuple[float, str] | None:
-    for hint in _TS_KEY_HINTS:
-        for k, v in row.items():
-            if hint in k.lower() or k.lower() in _TS_KEYS_EXACT:
-                parsed = _parse_timestamp_utc(v, day_first=day_first)
-                if parsed is not None:
-                    return parsed
-    for v in row.values():
-        parsed = _parse_timestamp_utc(v, day_first=day_first, epoch=False)
-        if parsed is not None:
-            return parsed
-    return None
-
-
-def _iter_rows(text: str, ext: str, rel: str, notes: list[str]) -> Iterator[tuple[int, dict[str, str] | None]]:
+def _rows(text: str, ext: str, rel: str, notes: list[str]) -> Iterator[tuple[int, dict[str, str]]]:
     if ext == ".jsonl":
-        for lineno, line in enumerate(io.StringIO(text, newline=None), start=1):
+        for number, line in enumerate(io.StringIO(text, newline=None), start=1):
             if not line.strip():
                 continue
             try:
-                obj = json.loads(line)
+                row = json.loads(line)
             except (ValueError, RecursionError):
-                notes.append(f"{rel}:{lineno}: invalid JSON skipped")
-                obj = None
-            yield lineno, {str(k): "" if v is None else str(v) for k, v in obj.items()} if isinstance(obj, dict) else None
+                notes.append(f"{rel}:{number}: invalid JSON skipped")
+                row = None
+            fields = row.items() if isinstance(row, dict) else ()
+            yield number, {key: "" if value is None else str(value) for key, value in fields}
         return
-    delimiter = "\t" if ext == ".tsv" else _detect_delimiter(text[:4096])
-    reader = csv.DictReader(io.StringIO(text, newline=""), delimiter=delimiter, restkey="extra_columns")
+    header = text[:4096].partition("\n")[0]
+    reader = csv.DictReader(
+        io.StringIO(text, newline=""),
+        delimiter="\t" if ext == ".tsv" else max(",\t;|", key=header.count),
+        restkey="extra_columns",
+    )
     try:
-        for lineno, row in enumerate(reader, start=2):
-            yield lineno, {
-                str(k): " ".join(v) if isinstance(v, list) else v or "" for k, v in row.items()
-            }
+        for number, row in enumerate(reader, start=2):
+            yield (
+                number,
+                {str(key): " ".join(value) if isinstance(value, list) else value or "" for key, value in row.items()},
+            )
     except csv.Error as exc:
         notes.append(f"{rel}: stopped after line {reader.line_num}: {exc}")
 
 
 def build_timeline(
-    root: Path,
-    *,
-    files: list[str],
-    identity: str,
-    aliases: list[str] | None = None,
-    limit: int = 100,
-    offset: int = 0,
-) -> tuple[dict[str, Any], str, list[str], dict[str, Any], dict[str, Any] | None]:
-    if not isinstance(files, list) or not files or len(files) > 25:
-        raise GuardError("INVALID_ARGUMENT", "files must be a list of 1 to 25 relative paths")
-    if not isinstance(identity, str) or not identity.strip():
-        raise GuardError("INVALID_ARGUMENT", "identity must be a nonempty string")
-    if not isinstance(limit, int) or limit < 1 or limit > LIMITS["timeline_events_returned"]:
-        raise GuardError("INVALID_ARGUMENT", f"limit must be between 1 and {LIMITS['timeline_events_returned']}")
-    if not isinstance(offset, int) or offset < 0:
-        raise GuardError("INVALID_ARGUMENT", "offset must be a non-negative integer")
-
-    alias_list: list[str] = []
-    if aliases is not None:
-        if not isinstance(aliases, list) or len(aliases) > 25:
-            raise GuardError("INVALID_ARGUMENT", "aliases must be a list of at most 25 strings")
-        alias_list = [str(a).strip() for a in aliases if str(a).strip()]
-
-    terms = [identity.strip().lower(), *[a.lower() for a in alias_list]]
-    terms = list(dict.fromkeys(terms))
-
-    matched_rows: list[tuple[float, dict[str, Any]]] = []
-    scanned_rows = 0
-    unparsed = 0
-    truncated = False
+    root: Path, *, files: list[str], identity: str, limit: int, offset: int, aliases: list[str] | None = None
+) -> Result:
+    identity, aliases = identity.strip(), [alias.strip() for alias in aliases or [] if alias.strip()]
+    if not identity:
+        raise GuardError("INVALID_ARGUMENT", "identity must not be blank")
+    terms = [term.lower() for term in (identity, *aliases)]
+    matched: list[tuple[datetime, dict[str, Any]]] = []
     notes: list[str] = []
-    source_hashes: dict[str, str] = {}
+    hashes: dict[str, str] = {}
+    scanned = unparsed = 0
 
-    root = resolve_root(root)
-    for rel_input in files:
-        target = resolve_evidence(root, rel_input, max_bytes=LIMITS["timeline_file_bytes"])
-        rel = target.relative_to(root).as_posix()
-        source_hashes[rel] = _hash_file(target)
-        ext = target.suffix.lower()
-
-        if ext not in {".jsonl", ".csv", ".tsv", ".txt"}:
+    for name in files:
+        target = resolve_evidence(root, name, max_bytes=LIMITS["timeline_file_bytes"])
+        rel, ext = target.relative_to(root).as_posix(), target.suffix.lower()
+        if ext not in (".jsonl", ".csv", ".tsv", ".txt"):
             raise GuardError("INVALID_PATH", f"unsupported log extension for build_timeline: {rel}")
-        text = _read_log_text(target, rel, notes)
+        hashes[rel] = _hash_file(target)
+        text = _read_log(target, rel, notes)
         day_first = _uses_day_first(text, rel, notes)
-        for lineno, row in _iter_rows(text, ext, rel, notes):
-            if scanned_rows >= LIMITS["timeline_rows"]:
-                truncated = True
-                notes.append(f"Reached row limit ({LIMITS['timeline_rows']}); remaining rows skipped.")
-                break
-            scanned_rows += 1
-            if row is None:
+        for line, row in islice(_rows(text, ext, rel, notes), LIMITS["timeline_rows"] - scanned):
+            scanned += 1
+            values = "\n".join(row.values()).lower()
+            term = next((term for term in terms if term in values), None)
+            if term is None:
                 continue
-            values = [v.lower() for v in row.values()]
-            matched_term = next((t for t in terms if any(t in v for v in values)), None)
-            if matched_term is None:
-                continue
-            ts = _find_row_timestamp(row, day_first)
-            if ts is None:
+            moment = _row_time(row, day_first)
+            if moment is None:
                 unparsed += 1
-                notes.append(f"{rel}:{lineno}: matched identity but timestamp could not be parsed")
+                notes.append(f"{rel}:{line}: matched identity but timestamp could not be parsed")
                 continue
-            matched_rows.append((
-                ts[0],
-                {
-                    "time_utc": ts[1],
-                    "source": rel,
-                    "line": lineno,
-                    "matched_term": matched_term,
-                    "fields": {k[:100]: v[:300] for k, v in list(row.items())[: LIMITS["listed_items"]]},
-                },
-            ))
+            fields = {key[:100]: value[:300] for key, value in islice(row.items(), LIMITS["listed_items"])}
+            matched.append(
+                (
+                    moment,
+                    {"time_utc": _iso(moment), "source": rel, "line": line, "matched_term": term, "fields": fields},
+                )
+            )
 
-        if truncated:
-            break
+    truncated = scanned >= LIMITS["timeline_rows"]
+    if truncated:
+        notes.insert(0, f"Reached row limit ({LIMITS['timeline_rows']}); remaining rows skipped.")
+    matched.sort(key=lambda pair: (pair[0], pair[1]["source"], pair[1]["line"]))
+    previous = None
+    for moment, event in matched:
+        event["delta_seconds"] = round((moment - previous).total_seconds(), 3) if previous else None
+        previous = moment
 
-    matched_rows.sort(key=lambda pair: (pair[0], pair[1]["source"], pair[1]["line"]))
-    timeline_events: list[dict[str, Any]] = []
-    prev_epoch: float | None = None
-    for epoch, rec in matched_rows:
-        rec["delta_seconds"] = None if prev_epoch is None else round(epoch - prev_epoch, 3)
-        prev_epoch = epoch
-        timeline_events.append(rec)
-
-    page = _fit_page(timeline_events[offset : offset + limit])
-    shown_notes = [_clip(n) for n in notes[:50]]
-    taint = scan_taint({"events": page, "notes": shown_notes})
-    data = {
-        "identity": identity.strip(),
-        "aliases": alias_list,
-        "rows_scanned": scanned_rows,
-        "truncated": truncated,
-        "total_matched": len(timeline_events),
-        "matched_without_timestamp": unparsed,
-        "offset": offset,
-        "limit": limit,
-        "next_offset": _next_offset(offset, len(page), len(timeline_events)),
-        "events": page,
-        "notes": shown_notes,
-    }
-    summary = (
-        f"Correlated {len(timeline_events)} timeline event(s) across {len(files)} file(s) "
-        f"for '{identity.strip()}' ({scanned_rows} rows scanned)."
+    page, paging = _page([event for _, event in matched[offset : offset + limit]], offset, limit, len(matched))
+    notes = [_clip(note) for note in notes[:50]]
+    return Result(
+        summary=f"Correlated {len(matched)} timeline event(s) across {len(files)} file(s) for '{identity}' ({scanned} rows scanned).",
+        data={
+            "identity": identity,
+            "aliases": aliases,
+            "rows_scanned": scanned,
+            "truncated": truncated,
+            "total_matched": len(matched),
+            "matched_without_timestamp": unparsed,
+            **paging,
+            "events": page,
+            "notes": notes,
+        },
+        limitations=[
+            "Timestamps without an explicit timezone offset are assumed to be UTC.",
+            "Slash dates are read as month/day/year unless the file contains a day above 12 in first position.",
+            f"Row scanning stops at {LIMITS['timeline_rows']} total rows and {LIMITS['timeline_file_bytes']} bytes per file.",
+            "Identity matching is case-insensitive substring matching across log fields.",
+        ],
+        source=list(hashes),
+        sha256=hashes,
+        taint=scan_taint({"events": page, "notes": notes}),
     )
-    limitations = [
-        "Timestamps without an explicit timezone offset are assumed to be UTC.",
-        "Slash dates are read as month/day/year unless the file contains a day above 12 in first position.",
-        f"Row scanning stops at {LIMITS['timeline_rows']} total rows and {LIMITS['timeline_file_bytes']} bytes per file.",
-        "Identity matching is case-insensitive substring matching across log fields.",
-    ]
-    provenance = {
-        "source": list(source_hashes.keys()),
-        "sha256": source_hashes,
-        "parameters_sha256": digest({
-            "files": files,
-            "identity": identity.strip(),
-            "aliases": alias_list,
-            "limit": limit,
-            "offset": offset,
-        }),
-    }
-    return data, summary, limitations, provenance, taint
+
+
+# Live network
 
 
 def classify_ip_scope(addr: str) -> str:
@@ -1115,336 +833,123 @@ def classify_ip_scope(addr: str) -> str:
     return "Public"
 
 
-def port_matches_spec(values: Any, target_port: int) -> bool:
-    if values is None:
-        return False
-    items = values if isinstance(values, list) else [values]
-    for raw in items:
-        for part in str(raw).split(","):
-            token = part.strip()
-            if not token:
-                continue
-            if token.lower() == "any":
-                return True
-            if "-" in token:
-                lo_s, _, hi_s = token.partition("-")
-                if lo_s.isdigit() and hi_s.isdigit() and int(lo_s) <= target_port <= int(hi_s):
-                    return True
-            elif token.isdigit() and int(token) == target_port:
-                return True
+def port_matches(spec: Any, port: int) -> bool:
+    for token in str(spec if not isinstance(spec, list) else ",".join(map(str, spec))).lower().split(","):
+        low, _, high = token.strip().partition("-")
+        if low == "any" or (low.isdigit() and (high or low).isdigit() and int(low) <= port <= int(high or low)):
+            return True
     return False
 
 
 _NET_PS_SCRIPT = r"""
 $proto = $env:BLUEWARD_ARG_PROTO
 $state = $env:BLUEWARD_ARG_STATE
-$portFilter = if ($env:BLUEWARD_ARG_PORT) { [int]$env:BLUEWARD_ARG_PORT } else { 0 }
-$incFw = ($env:BLUEWARD_ARG_FW -eq '1')
-$limit = [int]$env:BLUEWARD_ARG_LIMIT
+$port = [int]$env:BLUEWARD_ARG_PORT
 
-$procCache = @{}
-$sigCache = @{}
-
-function Resolve-ProcInfo([int]$pidNum) {
-    if ($procCache.ContainsKey($pidNum)) { return $procCache[$pidNum] }
-    $info = [ordered]@{ name = $null; path = $null; signature = 'Unavailable'; signer = $null }
-    try {
-        $p = Get-Process -Id $pidNum -ErrorAction Stop
-        $info.name = $p.ProcessName
-        try {
-            $exe = $p.Path
-            if ($exe) {
-                $info.path = $exe
-                if ($sigCache.ContainsKey($exe)) {
-                    $info.signature = $sigCache[$exe].status
-                    $info.signer = $sigCache[$exe].signer
-                } else {
-                    try {
-                        $sig = Get-AuthenticodeSignature -FilePath $exe -ErrorAction Stop
-                        $st = [string]$sig.Status
-                        $sub = if ($sig.SignerCertificate) { [string]$sig.SignerCertificate.Subject } else { $null }
-                        $sigCache[$exe] = @{ status = $st; signer = $sub }
-                        $info.signature = $st
-                        $info.signer = $sub
-                    } catch {
-                        $sigCache[$exe] = @{ status = 'Unavailable'; signer = $null }
-                    }
-                }
-            }
-        } catch {}
-    } catch {}
-    $procCache[$pidNum] = $info
-    return $info
+$select = @{ ErrorAction = 'SilentlyContinue' }
+if ($port) { $select['LocalPort'] = $port }
+$sockets = @()
+if ($proto -ne 'UDP') {
+    $byState = if ($state -eq 'All') { @{} } else { @{ State = $state } }
+    $sockets += @(Get-NetTCPConnection @select @byState | Select-Object *, @{ n = 'Protocol'; e = { 'TCP' } })
+}
+if ($proto -ne 'TCP') {
+    $sockets += @(Get-NetUDPEndpoint @select | Select-Object *, @{ n = 'Protocol'; e = { 'UDP' } })
 }
 
-$rows = New-Object System.Collections.ArrayList
-
-if ($proto -eq 'TCP' -or $proto -eq 'All') {
-    $tcpParams = @{}
-    if ($state -ne 'All') { $tcpParams['State'] = $state }
-    if ($portFilter -gt 0) { $tcpParams['LocalPort'] = $portFilter }
-    $conns = @(Get-NetTCPConnection @tcpParams -ErrorAction SilentlyContinue)
-    foreach ($c in $conns) {
-        if ($rows.Count -ge $limit) { break }
-        $pi = Resolve-ProcInfo ([int]$c.OwningProcess)
-        [void]$rows.Add([ordered]@{
-            protocol = 'TCP'
-            state = [string]$c.State
-            local_address = [string]$c.LocalAddress
-            local_port = [int]$c.LocalPort
-            remote_address = [string]$c.RemoteAddress
-            remote_port = [int]$c.RemotePort
-            pid = [int]$c.OwningProcess
-            process = $pi.name
-            path = $pi.path
-            authenticode = $pi.signature
-            signer = $pi.signer
-        })
+$processes = @{}
+Get-Process | ForEach-Object { $processes[[int]$_.Id] = $_ }
+$signatures = @{}
+$rows = @(foreach ($socket in ($sockets | Select-Object -First ([int]$env:BLUEWARD_ARG_LIMIT))) {
+    $process = $processes[[int]$socket.OwningProcess]
+    $path = $null
+    try { $path = $process.Path } catch {}
+    if ($path -and -not $signatures.ContainsKey($path)) {
+        $signatures[$path] = try { Get-AuthenticodeSignature -LiteralPath $path } catch { $null }
     }
-}
-
-if (($proto -eq 'UDP' -or $proto -eq 'All') -and $rows.Count -lt $limit) {
-    $udpParams = @{}
-    if ($portFilter -gt 0) { $udpParams['LocalPort'] = $portFilter }
-    $udps = @(Get-NetUDPEndpoint @udpParams -ErrorAction SilentlyContinue)
-    foreach ($u in $udps) {
-        if ($rows.Count -ge $limit) { break }
-        $pi = Resolve-ProcInfo ([int]$u.OwningProcess)
-        [void]$rows.Add([ordered]@{
-            protocol = 'UDP'
-            state = 'Bound'
-            local_address = [string]$u.LocalAddress
-            local_port = [int]$u.LocalPort
-            remote_address = $null
-            remote_port = $null
-            pid = [int]$u.OwningProcess
-            process = $pi.name
-            path = $pi.path
-            authenticode = $pi.signature
-            signer = $pi.signer
-        })
+    $signature = if ($path) { $signatures[$path] } else { $null }
+    $tcp = $socket.Protocol -eq 'TCP'
+    [ordered]@{
+        protocol = $socket.Protocol
+        state = if ($tcp) { [string]$socket.State } else { 'Bound' }
+        local_address = [string]$socket.LocalAddress
+        local_port = [int]$socket.LocalPort
+        remote_address = if ($tcp) { [string]$socket.RemoteAddress } else { $null }
+        remote_port = if ($tcp) { [int]$socket.RemotePort } else { $null }
+        pid = [int]$socket.OwningProcess
+        process = $process.ProcessName
+        path = $path
+        authenticode = if ($signature) { [string]$signature.Status } else { 'Unavailable' }
+        signer = if ($signature.SignerCertificate) { [string]$signature.SignerCertificate.Subject } else { $null }
     }
-}
+})
 
-$fwRules = @()
-if ($incFw) {
-    $rulesMap = @{}
-    foreach ($r in @(Get-NetFirewallRule -Direction Inbound -Enabled True -ErrorAction SilentlyContinue)) {
-        $rulesMap[$r.Name] = $r
-    }
-    foreach ($pf in @(Get-NetFirewallPortFilter -ErrorAction SilentlyContinue)) {
-        if (-not $rulesMap.ContainsKey($pf.InstanceID)) { continue }
-        $r = $rulesMap[$pf.InstanceID]
-        $fwRules += [ordered]@{
-            name = [string]$r.DisplayName
-            action = [string]$r.Action
-            profile = [string]$r.Profile
-            protocol = [string]$pf.Protocol
-            local_port = $pf.LocalPort
+$firewall = @(if ($env:BLUEWARD_ARG_FIREWALL -eq '1') {
+    $rules = @{}
+    Get-NetFirewallRule -Direction Inbound -Enabled True -ErrorAction SilentlyContinue | ForEach-Object { $rules[$_.Name] = $_ }
+    foreach ($filter in Get-NetFirewallPortFilter -ErrorAction SilentlyContinue) {
+        $rule = $rules[$filter.InstanceID]
+        if (-not $rule) { continue }
+        [ordered]@{
+            name = [string]$rule.DisplayName
+            action = [string]$rule.Action
+            profile = [string]$rule.Profile
+            protocol = [string]$filter.Protocol
+            local_port = $filter.LocalPort
         }
     }
-}
+})
 
-$out = [ordered]@{
-    connections = $rows
-    firewall_rules = $fwRules
-}
-ConvertTo-Json -InputObject $out -Depth 5 -Compress
+ConvertTo-Json -InputObject ([ordered]@{ connections = $rows; firewall_rules = $firewall }) -Depth 5 -Compress
 """
 
 
 def snapshot_network(
-    *,
-    port: int | None = None,
-    protocol: str = "TCP",
-    state: str = "All",
-    include_firewall: bool = False,
-    limit: int = 100,
-) -> tuple[dict[str, Any], str, list[str], dict[str, Any], dict[str, Any] | None]:
-    if port is not None and (type(port) is not int or port < 1 or port > 65535):
-        raise GuardError("INVALID_ARGUMENT", "port must be an integer between 1 and 65535")
-    if protocol not in {"TCP", "UDP", "All"}:
-        raise GuardError("INVALID_ARGUMENT", "protocol must be TCP, UDP, or All")
-    if state not in {"Established", "Listen", "All"}:
-        raise GuardError("INVALID_ARGUMENT", "state must be Established, Listen, or All")
-    if not isinstance(limit, int) or limit < 1 or limit > 300:
-        raise GuardError("INVALID_ARGUMENT", "limit must be an integer between 1 and 300")
-
-    query_fw = bool(include_firewall or port is not None)
-    raw = _run_ps(
+    *, protocol: str, state: str, include_firewall: bool, limit: int, port: int | None = None
+) -> Result:
+    with_firewall = include_firewall or port is not None
+    found = _run_ps(
         _NET_PS_SCRIPT,
         {
             "PROTO": protocol,
             "STATE": state,
-            "PORT": str(port) if port is not None else "",
-            "FW": "1" if query_fw else "0",
-            "LIMIT": str(limit),
+            "PORT": port or 0,
+            "FIREWALL": int(with_firewall),
+            "LIMIT": limit,
         },
     )
-    if not isinstance(raw, dict):
-        raw = {"connections": [], "firewall_rules": []}
-
-    connections = _as_list(raw.get("connections"))
-    public_established = 0
-    unsigned_count = 0
-    listening_ports: set[int] = set()
+    connections = found["connections"]
     for conn in connections:
-        if not isinstance(conn, dict):
-            continue
-        conn["local_scope"] = classify_ip_scope(str(conn.get("local_address") or ""))
-        conn["remote_scope"] = classify_ip_scope(str(conn.get("remote_address") or "")) if conn.get("remote_address") else None
-        if conn.get("state") == "Established" and conn["remote_scope"] == "Public":
-            public_established += 1
-        if conn.get("state") == "Listen" and isinstance(conn.get("local_port"), int):
-            listening_ports.add(conn["local_port"])
-        if conn.get("authenticode") == "NotSigned":
-            unsigned_count += 1
-
-    matched_fw: list[dict[str, Any]] = []
-    if query_fw:
-        all_fw = _as_list(raw.get("firewall_rules"))
-        target_ports = {port} if port is not None else listening_ports
-        for rule in all_fw:
-            if not isinstance(rule, dict):
-                continue
-            rproto = str(rule.get("protocol", "Any")).upper()
-            if protocol != "All" and rproto not in {"ANY", protocol.upper()}:
-                continue
-            if not target_ports:
-                continue
-            if any(port_matches_spec(rule.get("local_port"), p) for p in target_ports):
-                matched_fw.append(rule)
-                if len(matched_fw) >= 100:
-                    break
-
-    data = {
-        "protocol": protocol,
-        "state": state,
-        "port_filter": port,
-        "counts": {
-            "connections": len(connections),
-            "public_established": public_established,
-            "unsigned_processes": unsigned_count,
-            "matching_inbound_firewall_rules": len(matched_fw),
-        },
-        "connections": connections,
-        "firewall_rules": matched_fw,
-    }
-    summary = (
-        f"Captured {len(connections)} socket(s) "
-        f"(public_established={public_established}, unsigned={unsigned_count}, fw_rules={len(matched_fw)})."
-    )
-    limitations = [
-        "Runs in the current Windows security context; executable paths and signatures for protected or elevated processes may show as Unavailable without administrator rights.",
-        "Firewall correlation lists enabled inbound candidate rules matching port and protocol; address, interface, and program filters are not evaluated.",
-    ]
-    provenance = {
-        "source": "windows:NetTCPIP+NetSecurity",
-        "sha256": None,
-        "parameters_sha256": digest({
-            "port": port,
+        conn["local_scope"] = classify_ip_scope(conn["local_address"])
+        conn["remote_scope"] = classify_ip_scope(conn["remote_address"]) if conn["remote_address"] else None
+    ports = {port} if port else {conn["local_port"] for conn in connections if conn["state"] == "Listen"}
+    rules = [
+        rule
+        for rule in found["firewall_rules"]
+        if (protocol == "All" or rule["protocol"].upper() in ("ANY", protocol))
+        and any(port_matches(rule["local_port"], number) for number in ports)
+    ][: LIMITS["listed_items"]]
+    public = sum(conn["state"] == "Established" and conn["remote_scope"] == "Public" for conn in connections)
+    unsigned = sum(conn["authenticode"] == "NotSigned" for conn in connections)
+    return Result(
+        summary=f"Captured {len(connections)} socket(s) (public_established={public}, unsigned={unsigned}, fw_rules={len(rules)}).",
+        data={
             "protocol": protocol,
             "state": state,
-            "include_firewall": include_firewall,
-            "limit": limit,
-        }),
-    }
-    return data, summary, limitations, provenance, scan_taint({"connections": connections, "firewall_rules": matched_fw})
-
-
-def _send_arp_windows(ipv4: str) -> tuple[str | None, float | None, str]:
-    if ipaddress.IPv4Address(ipv4).is_loopback:
-        return None, None, "loopback"
-    if sys.platform != "win32":
-        return None, None, "unsupported_os"
-    try:
-        dest_ip = struct.unpack("=I", socket.inet_aton(ipv4))[0]
-        mac_buf = (ctypes.c_ubyte * 6)()
-        mac_len = ctypes.c_ulong(6)
-        t0 = time.perf_counter()
-        rc = ctypes.windll.iphlpapi.SendARP(ctypes.c_ulong(dest_ip), ctypes.c_ulong(0), ctypes.byref(mac_buf), ctypes.byref(mac_len))
-        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-        if rc == 0 and mac_len.value == 6:
-            mac = ":".join(f"{b:02x}" for b in mac_buf)
-            return mac, elapsed_ms, "resolved"
-        return None, elapsed_ms, f"unresolved_win32_{rc}"
-    except OSError as exc:
-        return None, None, f"error:{exc}"
-
-
-def _probe_tcp_port(ipv4: str, port: int, timeout_sec: float) -> dict[str, Any]:
-    t0 = time.perf_counter()
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    sock.settimeout(timeout_sec)
-    try:
-        err = sock.connect_ex((ipv4, port))
-        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-        if err == 0:
-            state = "open"
-        elif err in {10060, 110}:
-            state = "timeout"
-        else:
-            state = "closed"
-        return {"port": port, "state": state, "latency_ms": elapsed_ms}
-    except socket.timeout:
-        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-        return {"port": port, "state": "timeout", "latency_ms": elapsed_ms}
-    except OSError:
-        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-        return {"port": port, "state": "closed", "latency_ms": elapsed_ms}
-    finally:
-        sock.close()
-
-
-def probe_lan(
-    *,
-    target_ip: str,
-    ports: list[int] | None = None,
-    timeout_ms: int = 1000,
-) -> tuple[dict[str, Any], str, list[str], dict[str, Any], dict[str, Any] | None]:
-    ipv4 = validate_private_ipv4(target_ip)
-    if not isinstance(timeout_ms, int) or timeout_ms < 100 or timeout_ms > 5000:
-        raise GuardError("INVALID_ARGUMENT", "timeout_ms must be an integer between 100 and 5000")
-
-    if ports is None:
-        port_list = list(DEFAULT_LAN_PORTS)
-    else:
-        if not isinstance(ports, list) or not ports or len(ports) > LIMITS["lan_ports"]:
-            raise GuardError("INVALID_ARGUMENT", f"ports must be a list of 1 to {LIMITS['lan_ports']} integers")
-        port_list = []
-        seen: set[int] = set()
-        for p in ports:
-            if type(p) is not int or p < 1 or p > 65535:
-                raise GuardError("INVALID_ARGUMENT", f"invalid port: {p!r}")
-            if p not in seen:
-                seen.add(p)
-                port_list.append(p)
-
-    mac, arp_ms, arp_status = _send_arp_windows(ipv4)
-    timeout_sec = timeout_ms / 1000.0
-    workers = min(32, len(port_list))
-    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-        results = list(pool.map(lambda p: _probe_tcp_port(ipv4, p, timeout_sec), port_list))
-
-    open_ports = [r["port"] for r in results if r["state"] == "open"]
-    data = {
-        "target_ip": ipv4,
-        "scope": classify_ip_scope(ipv4),
-        "arp_status": arp_status,
-        "mac": mac,
-        "arp_resolve_ms": arp_ms,
-        "open_ports": open_ports,
-        "probes": results,
-    }
-    summary = f"Probed {ipv4} (arp={arp_status}): {len(open_ports)}/{len(results)} TCP port(s) open."
-    limitations = [
-        "Restricted to RFC1918 private, IPv4 link-local, and loopback addresses; public targets are blocked.",
-        "ARP is unauthenticated and may return a cached entry from the local Windows ARP table.",
-        "SendARP resolves MAC addresses only on the local broadcast subnet.",
-    ]
-    provenance = {
-        "source": f"lan:{ipv4}",
-        "sha256": None,
-        "parameters_sha256": digest({"target_ip": ipv4, "ports": port_list, "timeout_ms": timeout_ms}),
-    }
-    return data, summary, limitations, provenance, {"flagged": False, "findings": []}
+            "port_filter": port,
+            "counts": {
+                "connections": len(connections),
+                "public_established": public,
+                "unsigned_processes": unsigned,
+                "matching_inbound_firewall_rules": len(rules),
+            },
+            "connections": connections,
+            "firewall_rules": rules,
+        },
+        limitations=[
+            "Runs in the current Windows security context; paths and signatures of protected processes may show as Unavailable without administrator rights.",
+            "Firewall correlation matches enabled inbound rules by port and protocol; address, interface and program filters are not evaluated.",
+        ],
+        source="windows:NetTCPIP+NetSecurity",
+        taint=scan_taint({"connections": connections, "firewall_rules": rules}),
+    )

@@ -6,7 +6,7 @@
 
 ---
 
-bluewardmcp exposes local email, event log, timeline, network and LAN triage tools over the Model Context Protocol (MCP) and as a standalone offline CLI. Every response uses a uniform `evidence_v1` envelope with provenance, explicit limitations, secret redaction, lexical prompt-injection taint detection and an optional SHA-256 hash-chained custody ledger.
+bluewardmcp exposes local email, event log, timeline and network triage tools over the Model Context Protocol (MCP) and as a standalone offline CLI. Every response uses a uniform `evidence_v1` envelope with provenance, explicit limitations, secret redaction, lexical prompt-injection taint detection and an optional SHA-256 hash-chained custody ledger.
 
 It modifies no files inside the evidence root, executes no extracted content, makes no outbound internet requests and calls no language model.
 
@@ -47,7 +47,7 @@ To connect an MCP client (Antigravity `mcp_config.json`, Claude Desktop/Code or 
 
 1. Confines every file read strictly inside `--root` and rejects path traversal, symbolic links, UNC/device paths and sensitive dotfiles.
 2. Parses local `.eml`, exported `.evtx`, and `.csv`/`.tsv`/`.txt`/`.jsonl` evidence with deterministic anti-DoS caps and UTC timestamp normalization.
-3. Captures live read-only Windows TCP/UDP socket snapshots with process Authenticode status, candidate inbound Firewall rules, and RFC1918-only LAN ARP/TCP reachability.
+3. Captures live read-only Windows TCP/UDP socket snapshots with process Authenticode status and candidate inbound Firewall rules.
 4. Scans untrusted evidence strings for hidden Unicode tags, bidi/zero-width characters, hidden HTML comments, exfiltration patterns and prompt-override markers before returning data to the model.
 5. Appends every permitted, blocked and failed call to an optional SHA-256 hash-chained JSONL ledger (`--ledger`).
 
@@ -60,7 +60,6 @@ To connect an MCP client (Antigravity `mcp_config.json`, Claude Desktop/Code or 
 | `inspect_evtx` | Reads exported `.evtx` files with the native Windows event log reader, extracts XML `EventData` and flags triage leads from Security, PowerShell and Sysmon logs |
 | `build_timeline` | Correlates `.csv`, `.tsv`, `.txt` and `.jsonl` logs around one identity and aliases into a UTC timeline with inter-event deltas |
 | `snapshot_network` | Lists local Windows TCP/UDP sockets, IP scopes, owning process Authenticode status and candidate inbound Firewall rules |
-| `probe_lan` | Resolves IPv4-to-MAC via Windows `SendARP` and checks bounded TCP ports on RFC1918 private, link-local or loopback hosts only |
 
 The server also exposes three MCP investigation playbooks (`prompts/list`): `triage_phishing`, `investigate_identity` and `triage_host_network`.
 
@@ -144,15 +143,13 @@ Example `evidence_v1` envelope (synthetic values):
 
 ## Scope and limits
 
-- File tools read strictly inside `--root` and reject symbolic links, UNC/device paths and sensitive dotfiles. `--ledger` must point outside `--root`.
-- `inspect_eml` caps inputs at 50 MiB, 30 MIME levels and 10,000 parts. SPF, DKIM and DMARC are read from the topmost `Authentication-Results` server ID and not cryptographically verified against DNS.
-- `inspect_evtx` reads exported `.evtx` files up to 200 MiB and returns at most 200 events and accepts at most 20 event IDs per call. Scanning stops after 15 seconds and reports `scan_partial`; triage leads are hints for review, not verdicts.
-- `build_timeline` caps files at 100 MiB and 200,000 scanned rows total. Timestamps without an offset are read as UTC.
-- Long results are returned in pages of about 80,000 characters; continue from `next_offset`.
-- `snapshot_network` runs in the current Windows security context; paths and Authenticode status of protected system processes may appear as `Unavailable` without administrator rights.
-- `probe_lan` accepts only RFC1918 private, IPv4 link-local and loopback addresses and at most 64 TCP ports per call; public IPv4 addresses, IPv6 and hostnames are blocked. ARP is unauthenticated and may reflect a cached local ARP entry.
-- Prompt-injection taint detection is lexical and rule-based: a finding does not prove malice, and a clean scan does not guarantee safety.
-- CLI exit codes: `0` clean success or valid ledger, `1` blocked policy check, taint-flagged evidence or tampered ledger, `2` invalid arguments or operational limit error.
+- File tools read only inside `--root`; `--ledger` must point outside it.
+- Caps: 50 MiB per email, 200 MiB per `.evtx`, 100 MiB per log and 200,000 rows per timeline.
+- Long results come in pages; continue from `next_offset`. `scan_partial` means a large `.evtx` was not read to the end.
+- Timestamps without an offset are read as UTC.
+- Email authentication is read from the headers, not verified against DNS.
+- Leads and taint findings are hints for review: a match does not prove malice and a clean result does not prove safety.
+- Exit codes: `0` clean, `1` blocked, taint-flagged or tampered ledger, `2` error.
 
 See [SECURITY.md](SECURITY.md) for security notes.
 

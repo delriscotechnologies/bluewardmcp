@@ -18,8 +18,7 @@ The server and CLI:
 
 - confine all file reads inside the explicit `--root` directory, rejecting path traversal, symbolic links, UNC/device paths and sensitive dotfiles (`.env`, `.ssh`, `.aws`, `.gnupg`, `id_rsa`, `id_ed25519`)
 - pass dynamic arguments to headless Windows PowerShell 5.1 strictly through environment variables (`BLUEWARD_ARG_*`), never by string interpolation into command lines
-- restrict `probe_lan` to RFC1918 private, IPv4 link-local and loopback addresses, blocking public IPv4 targets, IPv6 and hostnames
-- enforce hard size, MIME depth, row, port and subprocess timeout limits
+- enforce hard size, MIME part, row, page and subprocess timeout limits
 - redact detected secret tokens and cookies to their first four characters and length
 - scan untrusted evidence text for lexical prompt-injection patterns (`BW101` to `BW401`) and return findings alongside provenance and explicit limitations
 - write nothing inside `--root`; optional custody records are appended only to the external `--ledger` file, next to an empty `.lock` file that serializes concurrent servers
@@ -28,9 +27,7 @@ The server and CLI:
 
 - Taint detection is lexical and rule-based. Obfuscated, paraphrased or split prompt injections can evade every rule, and benign evidence can match. Findings are leads for review, not verdicts.
 - Email authentication headers (`Authentication-Results`) and `Received` hops are parsed as recorded in the `.eml` file without live DNS or cryptographic verification.
-- ARP resolution (`SendARP`) is unauthenticated and may return cached local ARP entries.
 - The hash-chained JSONL ledger detects accidental or casual modification after recording, but anyone with local write access can rewrite the entire file from genesis unless external anchors are kept outside the host. Removing the last entries leaves a valid shorter chain; only `verify --anchor` with a previously saved hash detects it.
-- `bluewardmcp` has no third-party runtime dependencies.
 
 ## Operational Guidance
 
