@@ -49,6 +49,7 @@ LIMITS: dict[str, int] = {
     "lan_ports": 64,
     "powershell_timeout_seconds": 25,
     "evtx_event_ids": 20,
+    "evtx_scan_seconds": 15,
     "response_chars": 80_000,
     "listed_items": 100,
     "listed_chars": 500,
@@ -56,11 +57,10 @@ LIMITS: dict[str, int] = {
 
 csv.field_size_limit(LIMITS["timeline_file_bytes"])
 
+SYSMON_EVTX_IDS: tuple[int, ...] = (1, 3, 11, 22)
+
 DEFAULT_EVTX_IDS: tuple[int, ...] = (
-    1,
-    3,
-    11,
-    22,
+    *SYSMON_EVTX_IDS,
     1102,
     4104,
     4624,
@@ -676,86 +676,74 @@ def detect_evtx_leads(event: dict[str, Any]) -> list[str]:
 
 
 _EVTX_PS_SCRIPT = r"""
-$path = $env:BLUEWARD_ARG_PATH
-$idsRaw = $env:BLUEWARD_ARG_IDS
-$allFlag = $env:BLUEWARD_ARG_ALL
 $identity = $env:BLUEWARD_ARG_IDENTITY
 $limit = [int]$env:BLUEWARD_ARG_LIMIT
 $offset = [int]$env:BLUEWARD_ARG_OFFSET
+$budget = [int]$env:BLUEWARD_ARG_SCAN_SECONDS
+$sysmonIds = @($env:BLUEWARD_ARG_SYSMON_IDS -split ',' | Where-Object { $_ } | ForEach-Object { [int]$_ })
+$plainIdentity = $identity -and $identity -notmatch '[&<>''"]'
 
-$filter = @{ Path = $path }
-if ($allFlag -ne '1' -and $idsRaw) {
-    $idList = @($idsRaw -split ',' | Where-Object { $_ -match '^\d+$' } | ForEach-Object { [int]$_ })
-    if ($idList.Count -gt 0) {
-        $filter['Id'] = $idList
-    }
+$xpath = '*'
+if ($env:BLUEWARD_ARG_IDS) {
+    $xpath = '*[System[(' + (($env:BLUEWARD_ARG_IDS -split ',' | ForEach-Object { "EventID=$([int]$_)" }) -join ' or ') + ')]]'
+}
+$query = New-Object System.Diagnostics.Eventing.Reader.EventLogQuery(
+    $env:BLUEWARD_ARG_PATH, [System.Diagnostics.Eventing.Reader.PathType]::FilePath, $xpath)
+$query.ReverseDirection = $true
+
+function Test-Identity([string]$raw) {
+    $start = $raw.IndexOf('<EventData')
+    if ($start -lt 0) { $start = $raw.IndexOf('<UserData') }
+    if ($start -lt 0) { return $false }
+    if ($plainIdentity -and $raw.IndexOf($identity, $start, [System.StringComparison]::OrdinalIgnoreCase) -lt 0) { return $false }
+    $text = [System.Net.WebUtility]::HtmlDecode(($raw.Substring($start) -replace '<[^>]*>', "`n"))
+    return $text.IndexOf($identity, [System.StringComparison]::OrdinalIgnoreCase) -ge 0
 }
 
-$events = @()
-try {
-    $events = @(Get-WinEvent -FilterHashtable $filter -ErrorAction Stop)
-} catch {
-    if ($_.Exception.Message -match 'No events were found') {
-        $events = @()
-    } else {
-        throw
+$total = 0
+$partial = $false
+$page = New-Object System.Collections.ArrayList
+$clock = [System.Diagnostics.Stopwatch]::StartNew()
+$reader = New-Object System.Diagnostics.Eventing.Reader.EventLogReader($query)
+while ($null -ne ($ev = $reader.ReadEvent())) {
+    if ($clock.Elapsed.TotalSeconds -gt $budget) {
+        $partial = $true
+        break
     }
+    if ($sysmonIds -contains $ev.Id -and $ev.ProviderName -notlike '*sysmon*') { continue }
+    if ($identity -and -not (Test-Identity $ev.ToXml())) { continue }
+    if ($total -ge $offset -and $page.Count -lt $limit) { [void]$page.Add($ev) } else { $ev.Dispose() }
+    $total++
 }
 
-$matched = New-Object System.Collections.ArrayList
-foreach ($ev in $events) {
+$rows = @(foreach ($ev in $page) {
     $xml = [xml]$ev.ToXml()
-    $ed = @{}
-    if ($xml.Event.EventData -and $xml.Event.EventData.Data) {
-        $idx = 0
-        foreach ($d in $xml.Event.EventData.Data) {
-            $k = if ($d.PSObject.Properties['Name'] -and $d.Name) { [string]$d.Name } else { "Data$idx" }
-            $v = if ($d.PSObject.Properties['#text']) { [string]$d.'#text' } else { [string]$d }
-            $ed[$k] = $v
-            $idx++
-        }
+    $fields = [ordered]@{}
+    $index = 0
+    foreach ($node in $xml.SelectNodes("/*/*[local-name()='EventData']/*[local-name()='Data'] | /*/*[local-name()='UserData']//*[not(*)]")) {
+        $name = $node.GetAttribute('Name')
+        if (-not $name) { $name = if ($node.get_LocalName() -eq 'Data') { "Data$index" } else { $node.get_LocalName() } }
+        $fields[$name] = [string]$node.get_InnerText()
+        $index++
     }
-    $msg = if ($ev.Message) { [string]$ev.Message } else { '' }
-    if ($msg.Length -gt 800) { $msg = $msg.Substring(0, 800) }
-    if ($identity) {
-        $hit = ($msg.IndexOf($identity, [System.StringComparison]::OrdinalIgnoreCase) -ge 0)
-        if (-not $hit) {
-            foreach ($val in $ed.Values) {
-                if ($val -and $val.IndexOf($identity, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
-                    $hit = $true
-                    break
-                }
-            }
-        }
-        if (-not $hit) { continue }
-    }
-    $ts = if ($ev.TimeCreated) { $ev.TimeCreated.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss+00:00') } else { $null }
-    [void]$matched.Add([ordered]@{
+    $message = ''
+    $level = ''
+    try { $message = [string]$ev.FormatDescription() } catch {}
+    try { $level = [string]$ev.LevelDisplayName } catch {}
+    if ($message.Length -gt 800) { $message = $message.Substring(0, 800) }
+    [ordered]@{
         record_id = $ev.RecordId
         event_id = [int]$ev.Id
-        time_utc = $ts
+        time_utc = if ($ev.TimeCreated) { $ev.TimeCreated.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss+00:00') } else { $null }
         provider = [string]$ev.ProviderName
-        level = [string]$ev.LevelDisplayName
+        level = $level
         computer = [string]$ev.MachineName
-        event_data = $ed
-        message = $msg
-    })
-}
-
-$total = $matched.Count
-$slice = @()
-if ($offset -lt $total) {
-    $end = [Math]::Min($total - 1, $offset + $limit - 1)
-    for ($i = $offset; $i -le $end; $i++) {
-        $slice += $matched[$i]
+        event_data = $fields
+        message = $message
     }
-}
+})
 
-$out = [ordered]@{
-    total_matched = $total
-    events = $slice
-}
-ConvertTo-Json -InputObject $out -Depth 6 -Compress
+ConvertTo-Json -InputObject ([ordered]@{ total_matched = $total; partial = $partial; events = $rows }) -Depth 6 -Compress
 """
 
 
@@ -798,7 +786,8 @@ def inspect_evtx(
         {
             "PATH": str(target),
             "IDS": ",".join(str(i) for i in ids_to_use),
-            "ALL": "1" if all_events else "0",
+            "SYSMON_IDS": ",".join(str(i) for i in SYSMON_EVTX_IDS) if event_ids is None and not all_events else "",
+            "SCAN_SECONDS": str(LIMITS["evtx_scan_seconds"]),
             "IDENTITY": identity.strip(),
             "LIMIT": str(limit),
             "OFFSET": str(offset),
@@ -824,6 +813,7 @@ def inspect_evtx(
     total = int(raw_result.get("total_matched", len(events)))
     data = {
         "total_matched": total,
+        "scan_partial": bool(raw_result.get("partial")),
         "offset": offset,
         "limit": limit,
         "next_offset": _next_offset(offset, len(events), total),
@@ -834,8 +824,10 @@ def inspect_evtx(
     }
     summary = f"Read {rel_path}: {total} matching event(s) (returning {len(events)}), leads={sum(lead_counts.values())}."
     limitations = [
-        "Reads exported offline .evtx files via Get-WinEvent without modifying the file.",
+        "Reads exported offline .evtx files with the Windows event log reader without modifying the file.",
         "Detected leads (for example RC4 0x17 Kerberos tickets or encoded command lines) are triage hints, not verdicts.",
+        f"Scanning stops after {LIMITS['evtx_scan_seconds']} seconds; when scan_partial is true, older events were not read.",
+        "Identity matching reads EventData and UserData values, not the rendered message.",
         "Event messages are truncated to 800 characters and EventData values to 500; leads and taint use the full EventData.",
         "Sysmon and PowerShell 4104 leads need that logging enabled on the source host.",
     ]

@@ -239,13 +239,17 @@ def resolve_subdir(root: Path, subfolder: str) -> Path:
     return resolved
 
 
+def _lock_path(ledger_path: Path) -> Path:
+    return ledger_path.with_name(ledger_path.name + ".lock")
+
+
 def resolve_ledger_path(ledger_path: str | Path, root: Path | None = None) -> Path:
     raw = str(ledger_path).strip()
     if not raw or "\x00" in raw or raw.startswith(("\\\\", "//")):
         raise GuardError("INVALID_LEDGER", "ledger path must be a regular local file path")
     p = Path(raw)
-    if p.is_symlink() or (p.exists() and p.is_dir()):
-        raise GuardError("INVALID_LEDGER", f"ledger path cannot be a directory or symlink: {raw}")
+    if p.is_symlink() or p.is_dir() or _lock_path(p).is_symlink():
+        raise GuardError("INVALID_LEDGER", f"ledger and its .lock file cannot be a directory or symlink: {raw}")
     if not p.parent.exists() or not p.parent.is_dir() or p.parent.is_symlink():
         raise GuardError("INVALID_LEDGER", f"ledger parent directory does not exist: {p.parent}")
     resolved_parent = Path(os.path.realpath(p.parent))
@@ -440,7 +444,10 @@ class Ledger:
 
     @contextmanager
     def exclusive(self) -> Iterator[None]:
-        with self.path.with_name(self.path.name + ".lock").open("a+b") as handle:
+        lock_path = _lock_path(self.path)
+        if lock_path.is_symlink():
+            raise GuardError("INVALID_LEDGER", "ledger lock file cannot be a symlink")
+        with lock_path.open("a+b") as handle:
             _lock_file(handle, acquire=True)
             try:
                 self._sync()
@@ -553,22 +560,25 @@ def make_envelope(
     error_code: str | None = None,
 ) -> dict[str, Any]:
     redacted_data, redacted_paths = redact_secrets(data)
+    redacted_summary, summary_paths = redact_secrets(summary, "summary")
+    redacted_provenance, provenance_paths = redact_secrets(provenance, "provenance")
     if taint is None:
         taint_result = scan_taint(redacted_data) if scan_untrusted else {"flagged": False, "findings": []}
     else:
         taint_result = taint
+    redacted_taint, taint_paths = redact_secrets(taint_result, "taint")
     payload = {
         "schema": "evidence_v1",
         "evidence_id": None,
         "tool": tool,
         "status": status,
         "captured_at": utc_now(),
-        "summary": redact_secrets(summary)[0],
+        "summary": redacted_summary,
         "data": redacted_data,
-        "taint": redact_secrets(taint_result)[0],
-        "redacted_paths": redacted_paths,
+        "taint": redacted_taint,
+        "redacted_paths": redacted_paths + summary_paths + taint_paths + provenance_paths,
         "limitations": limitations,
-        "provenance": redact_secrets(provenance)[0],
+        "provenance": redacted_provenance,
     }
     if ledger is None:
         payload["evidence_id"] = f"ev-{digest(payload)[:12]}"

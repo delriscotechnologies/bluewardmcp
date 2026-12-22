@@ -57,7 +57,7 @@ To connect an MCP client (Antigravity `mcp_config.json`, Claude Desktop/Code or 
 | --- | --- |
 | `catalog_evidence` | Inventories files under `--root` with categories, sizes, UTC timestamps and SHA-256 hashes |
 | `inspect_eml` | Extracts RFC 2047 headers, topmost `Authentication-Results`, oldest `Received` hop, URLs, attachment SHA-256 hashes and embedded messages |
-| `inspect_evtx` | Reads exported `.evtx` files via headless `Get-WinEvent`, extracts XML `EventData` and flags triage leads from Security, PowerShell and Sysmon logs |
+| `inspect_evtx` | Reads exported `.evtx` files with the native Windows event log reader, extracts XML `EventData` and flags triage leads from Security, PowerShell and Sysmon logs |
 | `build_timeline` | Correlates `.csv`, `.tsv`, `.txt` and `.jsonl` logs around one identity and aliases into a UTC timeline with inter-event deltas |
 | `snapshot_network` | Lists local Windows TCP/UDP sockets, IP scopes, owning process Authenticode status and candidate inbound Firewall rules |
 | `probe_lan` | Resolves IPv4-to-MAC via Windows `SendARP` and checks bounded TCP ports on RFC1918 private, link-local or loopback hosts only |
@@ -146,7 +146,7 @@ Example `evidence_v1` envelope (synthetic values):
 
 - File tools read strictly inside `--root` and reject symbolic links, UNC/device paths and sensitive dotfiles. `--ledger` must point outside `--root`.
 - `inspect_eml` caps inputs at 50 MiB, 30 MIME levels and 10,000 parts. SPF, DKIM and DMARC are read from the topmost `Authentication-Results` server ID and not cryptographically verified against DNS.
-- `inspect_evtx` reads exported `.evtx` files up to 200 MiB and returns at most 200 events and accepts at most 20 event IDs per call; triage leads are hints for review, not verdicts.
+- `inspect_evtx` reads exported `.evtx` files up to 200 MiB and returns at most 200 events and accepts at most 20 event IDs per call. Scanning stops after 15 seconds and reports `scan_partial`; triage leads are hints for review, not verdicts.
 - `build_timeline` caps files at 100 MiB and 200,000 scanned rows total. Timestamps without an offset are read as UTC.
 - Long results are returned in pages of about 80,000 characters; continue from `next_offset`.
 - `snapshot_network` runs in the current Windows security context; paths and Authenticode status of protected system processes may appear as `Unavailable` without administrator rights.
