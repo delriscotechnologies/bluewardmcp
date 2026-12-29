@@ -229,8 +229,9 @@ def handle_message(msg: dict[str, Any], *, root: Path, ledger: Ledger | None) ->
     try:
         if method == "initialize":
             requested = params.get("protocolVersion")
+            supported = (LATEST_PROTOCOL, *HANDSHAKE_PROTOCOLS)
             result: dict[str, Any] = {
-                "protocolVersion": requested if requested in HANDSHAKE_PROTOCOLS else HANDSHAKE_PROTOCOLS[0],
+                "protocolVersion": requested if requested in supported else HANDSHAKE_PROTOCOLS[0],
                 "capabilities": CAPABILITIES,
                 "serverInfo": SERVER_INFO,
                 "instructions": SERVER_INSTRUCTIONS,

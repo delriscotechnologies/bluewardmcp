@@ -95,6 +95,10 @@ def _run_ps(script: str, arguments: dict[str, Any]) -> dict[str, Any]:
                 "-NoLogo",
                 "-NoProfile",
                 "-NonInteractive",
+                "-InputFormat",
+                "None",
+                "-OutputFormat",
+                "Text",
                 "-ExecutionPolicy",
                 "Bypass",
                 "-Command",
@@ -105,6 +109,7 @@ def _run_ps(script: str, arguments: dict[str, Any]) -> dict[str, Any]:
             capture_output=True,
             encoding="utf-8",
             errors="replace",
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             timeout=seconds,
         )
     except subprocess.TimeoutExpired as exc:
@@ -247,7 +252,8 @@ def _attachment_warning(filename: str, content: bytes, *, inside_zip: bool = Fal
         return f"risky file type {last}"
     if content[:2] == b"PK" and not inside_zip:
         try:
-            names = zipfile.ZipFile(io.BytesIO(content)).namelist()
+            with zipfile.ZipFile(io.BytesIO(content)) as zf:
+                names = list(islice(zf.namelist(), 1000))
         except (zipfile.BadZipFile, ValueError, OSError, NotImplementedError):
             return "damaged zip structure"
         if any(name.lower().endswith("vbaproject.bin") for name in names):
@@ -649,41 +655,50 @@ $partial = $false
 $page = New-Object System.Collections.ArrayList
 $clock = [System.Diagnostics.Stopwatch]::StartNew()
 $reader = New-Object System.Diagnostics.Eventing.Reader.EventLogReader($query)
-while ($null -ne ($ev = $reader.ReadEvent())) {
-    if ($clock.Elapsed.TotalSeconds -gt $budget) {
-        $partial = $true
-        break
+try {
+    while ($null -ne ($ev = $reader.ReadEvent())) {
+        if ($clock.Elapsed.TotalSeconds -gt $budget) {
+            $ev.Dispose()
+            $partial = $true
+            break
+        }
+        if ($sysmonIds -contains $ev.Id -and $ev.ProviderName -notlike '*sysmon*') { $ev.Dispose(); continue }
+        if ($identity -and -not (Test-Identity $ev.ToXml())) { $ev.Dispose(); continue }
+        if ($total -ge $offset -and $page.Count -lt $limit) { [void]$page.Add($ev) } else { $ev.Dispose() }
+        $total++
     }
-    if ($sysmonIds -contains $ev.Id -and $ev.ProviderName -notlike '*sysmon*') { continue }
-    if ($identity -and -not (Test-Identity $ev.ToXml())) { continue }
-    if ($total -ge $offset -and $page.Count -lt $limit) { [void]$page.Add($ev) } else { $ev.Dispose() }
-    $total++
+} finally {
+    $reader.Dispose()
 }
 
 $rows = @(foreach ($ev in $page) {
-    $xml = [xml]$ev.ToXml()
-    $fields = [ordered]@{}
-    $index = 0
-    foreach ($node in $xml.SelectNodes("/*/*[local-name()='EventData']/*[local-name()='Data'] | /*/*[local-name()='UserData']//*[not(*)]")) {
-        $name = $node.GetAttribute('Name')
-        if (-not $name) { $name = if ($node.get_LocalName() -eq 'Data') { "Data$index" } else { $node.get_LocalName() } }
-        $fields[$name] = [string]$node.get_InnerText()
-        $index++
-    }
-    $message = ''
-    $level = ''
-    try { $message = [string]$ev.FormatDescription() } catch {}
-    try { $level = [string]$ev.LevelDisplayName } catch {}
-    if ($message.Length -gt 800) { $message = $message.Substring(0, 800) }
-    [ordered]@{
-        record_id = $ev.RecordId
-        event_id = [int]$ev.Id
-        time_utc = if ($ev.TimeCreated) { $ev.TimeCreated.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss+00:00') } else { $null }
-        provider = [string]$ev.ProviderName
-        level = $level
-        computer = [string]$ev.MachineName
-        event_data = $fields
-        message = $message
+    try {
+        $xml = [xml]$ev.ToXml()
+        $fields = [ordered]@{}
+        $index = 0
+        foreach ($node in $xml.SelectNodes("/*/*[local-name()='EventData']/*[local-name()='Data'] | /*/*[local-name()='UserData']//*[not(*)]")) {
+            $name = $node.GetAttribute('Name')
+            if (-not $name) { $name = if ($node.get_LocalName() -eq 'Data') { "Data$index" } else { $node.get_LocalName() } }
+            $fields[$name] = [string]$node.get_InnerText()
+            $index++
+        }
+        $message = ''
+        $level = ''
+        try { $message = [string]$ev.FormatDescription() } catch {}
+        try { $level = [string]$ev.LevelDisplayName } catch {}
+        if ($message.Length -gt 800) { $message = $message.Substring(0, 800) }
+        [ordered]@{
+            record_id = $ev.RecordId
+            event_id = [int]$ev.Id
+            time_utc = if ($ev.TimeCreated) { $ev.TimeCreated.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss+00:00') } else { $null }
+            provider = [string]$ev.ProviderName
+            level = $level
+            computer = [string]$ev.MachineName
+            event_data = $fields
+            message = $message
+        }
+    } finally {
+        $ev.Dispose()
     }
 })
 
