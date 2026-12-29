@@ -29,6 +29,7 @@ SERVER_INSTRUCTIONS = (
 
 _STRING = {"type": "string"}
 _PORT = {"type": "integer", "minimum": 1, "maximum": 65535}
+_EVENT_ID = {"type": "integer", "minimum": 0, "maximum": 65535}
 _OFFSET = {"type": "integer", "minimum": 0, "default": 0}
 _JSON_TYPES = {"string": str, "integer": int, "boolean": bool, "array": list}
 
@@ -85,9 +86,18 @@ TOOLS: dict[str, dict[str, Any]] = {
         "triage leads (Security, PowerShell 4104 and Sysmon) and prompt-injection taint.",
         {
             "path": {**_STRING, "description": "Relative path to an EVTX file inside the evidence root."},
-            "event_ids": {"type": "array", "items": _PORT, "maxItems": 20},
+            "event_ids": {
+                "type": "array",
+                "items": _EVENT_ID,
+                "maxItems": 20,
+                "description": "Optional Event IDs to match; omit to scan built-in triage Event IDs.",
+            },
             "identity": {**_STRING, "description": "Optional case-insensitive substring filter."},
-            "all_events": {"type": "boolean", "default": False},
+            "all_events": {
+                "type": "boolean",
+                "default": False,
+                "description": "Set true to include all Event IDs instead of built-in security triage IDs.",
+            },
             "limit": _limit(200, 50),
             "offset": _OFFSET,
         },
@@ -97,9 +107,20 @@ TOOLS: dict[str, dict[str, Any]] = {
         "Correlate CSV, TSV, TXT, LOG or JSONL logs inside the evidence root around one identity and optional aliases "
         "into a UTC timeline.",
         {
-            "files": {"type": "array", "items": _STRING, "minItems": 1, "maxItems": 25},
-            "identity": {**_STRING, "minLength": 1},
-            "aliases": {"type": "array", "items": _STRING, "maxItems": 25},
+            "files": {
+                "type": "array",
+                "items": _STRING,
+                "minItems": 1,
+                "maxItems": 25,
+                "description": "Relative CSV, TSV, TXT, LOG or JSONL paths inside the evidence root.",
+            },
+            "identity": {**_STRING, "minLength": 1, "description": "Primary username, email, hostname or IP to correlate."},
+            "aliases": {
+                "type": "array",
+                "items": _STRING,
+                "maxItems": 25,
+                "description": "Optional extra identifiers for the same entity.",
+            },
             "limit": _limit(200, 100),
             "offset": _OFFSET,
         },
@@ -110,10 +131,27 @@ TOOLS: dict[str, dict[str, Any]] = {
         "Capture read-only Windows TCP/UDP sockets with owning processes, IP scopes, Authenticode status and "
         "candidate inbound Firewall rules.",
         {
-            "port": _PORT,
-            "protocol": {**_STRING, "enum": ["TCP", "UDP", "All"], "default": "TCP"},
-            "state": {**_STRING, "enum": ["Established", "Listen", "All"], "default": "All"},
-            "include_firewall": {"type": "boolean", "default": False},
+            "port": {
+                **_PORT,
+                "description": "Optional local TCP/UDP port filter (also includes matching inbound Firewall rules).",
+            },
+            "protocol": {
+                **_STRING,
+                "enum": ["TCP", "UDP", "All"],
+                "default": "TCP",
+                "description": "Socket protocol to include.",
+            },
+            "state": {
+                **_STRING,
+                "enum": ["Established", "Listen", "All"],
+                "default": "All",
+                "description": "TCP connection state filter.",
+            },
+            "include_firewall": {
+                "type": "boolean",
+                "default": False,
+                "description": "Set true to correlate enabled inbound Windows Firewall rules.",
+            },
             "limit": _limit(300, 100),
         },
     ),
