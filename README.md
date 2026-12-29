@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/bluewardmcp-logo.jpg" alt="bluewardmcp" width="420">
+  <img src="assets/bluewardmcp-logo.jpg" alt="bluewardmcp" width="480">
 </p>
 
 <p align="center">Read-only Windows Blue Team MCP server for local evidence and host triage.</p>
