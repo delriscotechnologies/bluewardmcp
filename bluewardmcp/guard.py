@@ -18,6 +18,7 @@ except ImportError:
 
 GENESIS_HASH = "0" * 64
 MAX_FINDINGS = 50
+MAX_LEDGER_LINE_BYTES = 2_097_152
 SNIPPET_CHARS = 140
 FORBIDDEN_NAMES = frozenset({".env", ".ssh", ".aws", ".gnupg", "id_rsa", "id_ed25519"})
 
@@ -37,7 +38,7 @@ _SECRET_VALUE_RE = re.compile(
 _SECRET_RE = re.compile(
     r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]{0,4096}?-----END [A-Z ]*PRIVATE KEY-----"
     r"|-----BEGIN [A-Z ]*PRIVATE KEY-----"
-    r"|AKIA[0-9A-Z]{16}"
+    r"|\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"
     r"|\bgh[pousr]_[A-Za-z0-9]{20,}"
     r"|\bgithub_pat_[A-Za-z0-9_]{20,}"
     r"|\bsk-[A-Za-z0-9_-]{20,}"
@@ -324,17 +325,41 @@ class Ledger:
         self.path = path
         self.seq = 0
         self.head_sha256 = GENESIS_HASH
-        self._size = 0
+        self._offset = 0
         self._sync()
 
     def _sync(self) -> None:
         size = self.path.stat().st_size if self.path.exists() else 0
-        if size == self._size:
+        if size == self._offset:
             return
-        status = verify_ledger(self.path, anchor=self.head_sha256 if self.seq else None)
-        if not status["valid"]:
-            raise GuardError("LEDGER_CORRUPT", f"ledger failed verification: {status['error']}")
-        self.seq, self.head_sha256, self._size = status["entries"], status["head_sha256"], size
+        if size < self._offset:
+            raise GuardError("LEDGER_CORRUPT", "ledger failed verification: file was truncated or rewritten")
+        if self.path.is_symlink() or not self.path.is_file():
+            raise GuardError("INVALID_LEDGER", f"ledger file not found or invalid: {self.path}")
+        seq, prev = self.seq, self.head_sha256
+        with self.path.open("rb") as handle:
+            handle.seek(self._offset)
+            while True:
+                raw = handle.readline(MAX_LEDGER_LINE_BYTES + 1)
+                if not raw:
+                    break
+                if len(raw) > MAX_LEDGER_LINE_BYTES:
+                    raise GuardError("LEDGER_CORRUPT", f"ledger failed verification: line {seq + 1}: exceeds limit")
+                if not raw.endswith(b"\n"):
+                    raise GuardError(
+                        "LEDGER_CORRUPT", f"ledger failed verification: line {seq + 1}: incomplete trailing entry"
+                    )
+                seq += 1
+                try:
+                    entry = strict_loads(raw.rstrip(b"\r\n").decode("utf-8"))
+                    error = _entry_error(entry, seq, prev)
+                except ValueError as exc:
+                    error = str(exc)
+                if error:
+                    raise GuardError("LEDGER_CORRUPT", f"ledger failed verification: line {seq}: {error}")
+                prev = entry["entry_sha256"]
+            end_offset = handle.tell()
+        self.seq, self.head_sha256, self._offset = seq, prev, end_offset
 
     @contextmanager
     def exclusive(self) -> Iterator[None]:
@@ -358,7 +383,7 @@ class Ledger:
             )
             stream.flush()
             os.fsync(stream.fileno())
-        self.seq, self.head_sha256, self._size = body["seq"], entry_sha256, self.path.stat().st_size
+        self.seq, self.head_sha256, self._offset = body["seq"], entry_sha256, self.path.stat().st_size
         return {"seq": body["seq"], "prev_sha256": body["prev_sha256"], "entry_sha256": entry_sha256}
 
 
@@ -382,18 +407,27 @@ def verify_ledger(ledger_path: str | Path, *, anchor: str | None = None) -> dict
         raise GuardError("INVALID_LEDGER", f"ledger file not found or invalid: {ledger_path}")
     prev, error, statuses = GENESIS_HASH, None, []
     anchored = anchor is None
-    for seq, line in enumerate(path.read_bytes().splitlines(), start=1):
-        try:
-            entry = strict_loads(line.decode("utf-8"))
-            error = _entry_error(entry, seq, prev)
-        except ValueError as exc:
-            error = str(exc)
-        if error:
-            error = f"line {seq}: {error}"
-            break
-        prev = entry["entry_sha256"]
-        statuses.append(entry["status"])
-        anchored = anchored or prev == anchor
+    seq = 0
+    with path.open("rb") as handle:
+        while True:
+            raw = handle.readline(MAX_LEDGER_LINE_BYTES + 1)
+            if not raw:
+                break
+            seq += 1
+            if len(raw) > MAX_LEDGER_LINE_BYTES:
+                error = f"line {seq}: exceeds {MAX_LEDGER_LINE_BYTES} byte limit"
+                break
+            try:
+                entry = strict_loads(raw.rstrip(b"\r\n").decode("utf-8"))
+                error = _entry_error(entry, seq, prev)
+            except ValueError as exc:
+                error = str(exc)
+            if error:
+                error = f"line {seq}: {error}"
+                break
+            prev = entry["entry_sha256"]
+            statuses.append(entry["status"])
+            anchored = anchored or prev == anchor
     if not error and not anchored:
         error = "anchor hash not found: entries were removed or the chain was rewritten"
     return {

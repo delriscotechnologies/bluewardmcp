@@ -881,13 +881,18 @@ def _rows(text: str, ext: str, rel: str, notes: list[str]) -> Iterator[tuple[int
         notes.append(f"{rel}: stopped after line {reader.line_num}: {exc}")
 
 
+def _compile_term(term: str) -> re.Pattern[str]:
+    right = r"(?![A-Za-z0-9_.])" if re.fullmatch(r"\d{1,3}(?:\.\d{1,3}){3}", term) else r"(?![A-Za-z0-9_])"
+    return re.compile(rf"(?<![A-Za-z0-9_]){re.escape(term)}{right}", re.IGNORECASE)
+
+
 def build_timeline(
     root: Path, *, files: list[str], identity: str, limit: int, offset: int, aliases: list[str] | None = None
 ) -> Result:
     identity, aliases = identity.strip(), [alias.strip() for alias in aliases or [] if alias.strip()]
     if not identity:
         raise GuardError("INVALID_ARGUMENT", "identity must not be blank")
-    terms = [term.lower() for term in (identity, *aliases)]
+    terms = [(term.lower(), _compile_term(term)) for term in (identity, *aliases)]
     matched: list[tuple[datetime, dict[str, Any]]] = []
     notes: list[str] = []
     hashes: dict[str, str] = {}
@@ -903,8 +908,8 @@ def build_timeline(
         day_first = _uses_day_first(text, rel, notes)
         for line, row in islice(_rows(text, ext, rel, notes), LIMITS["timeline_rows"] - scanned):
             scanned += 1
-            values = "\n".join(row.values()).lower()
-            term = next((term for term in terms if term in values), None)
+            vals = tuple(row.values())
+            term = next((label for label, rx in terms if any(rx.search(v) for v in vals)), None)
             if term is None:
                 continue
             moment = _row_time(row, day_first)
@@ -948,7 +953,7 @@ def build_timeline(
             "Timestamps without an explicit timezone offset are assumed to be UTC.",
             "Slash dates are read as month/day/year unless the file contains a day above 12 in first position.",
             f"Row scanning stops at {LIMITS['timeline_rows']} total rows and {LIMITS['timeline_file_bytes']} bytes per file.",
-            "Identity matching is case-insensitive substring matching across log fields.",
+            "Identity matching uses case-insensitive token boundaries across log fields.",
         ],
         source=list(hashes),
         sha256=hashes,
@@ -982,9 +987,23 @@ def classify_ip_scope(addr: str) -> str:
     return "Public"
 
 
+_SYMBOLIC_PORTS: dict[str, tuple[int, int]] = {
+    "rpc": (49152, 65535),
+    "rpcepmap": (135, 135),
+    "iphttps": (443, 443),
+    "teredo": (3544, 3544),
+}
+
+
 def port_matches(spec: Any, port: int) -> bool:
     for token in str(spec if not isinstance(spec, list) else ",".join(map(str, spec))).lower().split(","):
-        low, _, high = token.strip().partition("-")
+        cleaned = token.strip()
+        if cleaned in _SYMBOLIC_PORTS:
+            lo, hi = _SYMBOLIC_PORTS[cleaned]
+            if lo <= port <= hi:
+                return True
+            continue
+        low, _, high = cleaned.partition("-")
         if low == "any" or (low.isdigit() and (high or low).isdigit() and int(low) <= port <= int(high or low)):
             return True
     return False
@@ -1013,10 +1032,11 @@ $rows = @(foreach ($socket in ($sockets | Select-Object -First ([int]$env:BLUEWA
     $process = $processes[[int]$socket.OwningProcess]
     $path = $null
     try { $path = $process.Path } catch {}
-    if ($path -and -not $signatures.ContainsKey($path)) {
+    $isUnc = $path -and ($path.StartsWith('\\') -or $path.StartsWith('//'))
+    if ($path -and -not $isUnc -and -not $signatures.ContainsKey($path)) {
         $signatures[$path] = try { Get-AuthenticodeSignature -LiteralPath $path } catch { $null }
     }
-    $signature = if ($path) { $signatures[$path] } else { $null }
+    $signature = if ($path -and -not $isUnc) { $signatures[$path] } else { $null }
     $tcp = $socket.Protocol -eq 'TCP'
     [ordered]@{
         protocol = $socket.Protocol
@@ -1028,14 +1048,31 @@ $rows = @(foreach ($socket in ($sockets | Select-Object -First ([int]$env:BLUEWA
         pid = [int]$socket.OwningProcess
         process = $process.ProcessName
         path = $path
-        authenticode = if ($signature) { [string]$signature.Status } else { 'Unavailable' }
+        authenticode = if ($isUnc) { 'SkippedUNC' } elseif ($signature) { [string]$signature.Status } else { 'Unavailable' }
         signer = if ($signature.SignerCertificate) { [string]$signature.SignerCertificate.Subject } else { $null }
     }
 })
 
 $firewall = @(if ($env:BLUEWARD_ARG_FIREWALL -eq '1') {
+    $activeProfiles = @(Get-NetConnectionProfile -ErrorAction SilentlyContinue | ForEach-Object {
+        switch ([string]$_.NetworkCategory) {
+            'DomainAuthenticated' { 'Domain' }
+            'Private' { 'Private' }
+            'Public' { 'Public' }
+        }
+    } | Select-Object -Unique)
     $rules = @{}
-    Get-NetFirewallRule -Direction Inbound -Enabled True -ErrorAction SilentlyContinue | ForEach-Object { $rules[$_.Name] = $_ }
+    Get-NetFirewallRule -Direction Inbound -Enabled True -ErrorAction SilentlyContinue | ForEach-Object {
+        $prof = [string]$_.Profile
+        if ($activeProfiles.Count -gt 0 -and $prof -ne 'Any') {
+            $matched = $false
+            foreach ($ap in $activeProfiles) {
+                if ($prof -match "\b$ap\b") { $matched = $true; break }
+            }
+            if (-not $matched) { return }
+        }
+        $rules[$_.Name] = $_
+    }
     foreach ($filter in Get-NetFirewallPortFilter -ErrorAction SilentlyContinue) {
         $rule = $rules[$filter.InstanceID]
         if (-not $rule) { continue }

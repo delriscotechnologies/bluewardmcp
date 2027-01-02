@@ -17,6 +17,7 @@ from bluewardmcp.guard import GuardError, Ledger, Result, make_envelope, resolve
 
 LATEST_PROTOCOL = "2026-07-28"
 HANDSHAKE_PROTOCOLS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
+MAX_LINE_BYTES = 10_485_760
 SERVER_INFO = {"name": "bluewardmcp", "version": __version__}
 CAPABILITIES: dict[str, Any] = {"tools": {}, "prompts": {}}
 
@@ -317,19 +318,37 @@ def _error(req_id: Any, code: int, message: str, data: Any = None) -> dict[str, 
     return {"jsonrpc": "2.0", "id": req_id, "error": error}
 
 
-def serve_stdio(root: Path, ledger: Ledger | None = None) -> int:
-    for raw_line in sys.stdin.buffer:
-        if not raw_line.strip():
+def _iter_lines(stream: Any, limit: int = MAX_LINE_BYTES):
+    while True:
+        chunk = stream.readline(limit + 1)
+        if not chunk:
+            return
+        if len(chunk) > limit and not chunk.endswith(b"\n"):
+            while True:
+                extra = stream.readline(65536)
+                if not extra or extra.endswith(b"\n"):
+                    break
+            yield None
             continue
-        try:
-            msg = strict_loads(raw_line.decode("utf-8"))
-            response = (
-                handle_message(msg, root=root, ledger=ledger)
-                if isinstance(msg, dict)
-                else _error(None, -32600, "Invalid Request: expected JSON object")
-            )
-        except ValueError as exc:
-            response = _error(None, -32700, f"Parse error: {exc}")
+        yield chunk
+
+
+def serve_stdio(root: Path, ledger: Ledger | None = None) -> int:
+    for raw_line in _iter_lines(sys.stdin.buffer):
+        if raw_line is None:
+            response: dict[str, Any] | None = _error(None, -32600, f"Invalid Request: line exceeds {MAX_LINE_BYTES} bytes")
+        elif not raw_line.strip():
+            continue
+        else:
+            try:
+                msg = strict_loads(raw_line.decode("utf-8"))
+                response = (
+                    handle_message(msg, root=root, ledger=ledger)
+                    if isinstance(msg, dict)
+                    else _error(None, -32600, "Invalid Request: expected JSON object")
+                )
+            except ValueError as exc:
+                response = _error(None, -32700, f"Parse error: {exc}")
         if response is not None:
             sys.stdout.buffer.write(
                 json.dumps(response, allow_nan=False, separators=(",", ":")).encode("ascii") + b"\n"
